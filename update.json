@@ -1,6 +1,6 @@
 {
-  "versionCode": 9,
-  "versionName": "2.1.6",
+  "versionCode": 10,
+  "versionName": "2.1.7",
   "apkUrl": "https://github.com/roumo6/weixiu/releases/latest/download/app-debug.apk",
   "updateLog": "开 App 后台检查新版本，点「下载更新」自动下载安装包；同事记录改为点「👥同事」时拉取一次。"
 }
