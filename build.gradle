@@ -1,3 +1,41 @@
 plugins {
-    id 'com.android.application' version '7.4.2' apply false
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.weixiu.record'
+    compileSdk 33
+
+    defaultConfig {
+        applicationId "com.weixiu.record"
+        minSdk 24
+        targetSdk 33
+        versionCode 14
+        versionName "2.1.11"
+    }
+
+    // 固定签名：保证每次自动构建出来的包签名一致，才能覆盖安装、后台更新
+    signingConfigs {
+        weixiu {
+            storeFile file("../weixiu.jks")
+            storePassword "weixiu2026"
+            keyAlias "weixiu"
+            keyPassword "weixiu2026"
+        }
+    }
+
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.weixiu
+        }
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.weixiu
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
 }
