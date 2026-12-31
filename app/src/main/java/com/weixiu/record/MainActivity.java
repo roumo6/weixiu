@@ -6,14 +6,21 @@ import android.app.Dialog;
 import android.app.DownloadManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ContentProvider;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.database.Cursor;
+import android.database.MatrixCursor;
+import android.os.ParcelFileDescriptor;
+import android.provider.Settings;
 import android.net.Uri;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
@@ -32,6 +39,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -42,6 +50,9 @@ import org.json.JSONObject;
 import org.json.JSONTokener;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -57,12 +68,18 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 /** 维护记录：界面 1:1 复刻原网页版（蓝白卡片 + 右下浮动按钮 + 底部回收站面板） */
 public class MainActivity extends Activity {
 
     private static final int REQ_EXPORT = 200, REQ_IMPORT = 201;
     private static final int PAGE_SIZE = 9;
+    /** 自己实现的安装包共享通道（不用 androidx，避免动 gradle 依赖） */
+    private static final String APK_AUTHORITY = "com.weixiu.record.apk";
     // 更新信息依次尝试：GitHub 原始地址 → jsDelivr CDN → 国内代理（raw 被墙时兜底）
     private static final String[] UPDATE_URLS = {
             "https://raw.githubusercontent.com/roumo6/weixiu/main/update.json",
@@ -104,6 +121,8 @@ public class MainActivity extends Activity {
     private boolean sortByVillage = false;
     private Runnable trashRefresh;
     private String pendingExport;
+    private long lastAutoCheck = 0;
+    private int autoRetry = 0;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -112,8 +131,17 @@ public class MainActivity extends Activity {
         trash = Store.load(this, true);
         setContentView(buildUi());
         render();
-        // 后台检查新版本（不阻塞界面）；同事记录只在点「👥同事」时拉取
-        checkUpdate();
+        // 自动检查新版本放在 onResume 里统一处理（启动和回到前台都会查）
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // 打开 App / 切回前台都自动查一次；30 分钟内不重复，避免来回弹
+        long now = System.currentTimeMillis();
+        if (lastAutoCheck > 0 && now - lastAutoCheck < 30L * 60 * 1000) return;
+        lastAutoCheck = now;
+        new Handler(Looper.getMainLooper()).postDelayed(this::checkUpdate, 800);
     }
 
     // ==================== 主界面 ====================
@@ -902,15 +930,28 @@ public class MainActivity extends Activity {
 
     /** manual=true 时由用户手动点「检查更新」触发，会给出结果提示；自动检查静默失败 */
     private void checkUpdate(final boolean manual) {
+        final Dialog busy = manual ? showBusy("正在检查更新…") : null;
         new Thread(() -> {
             String json;
             try {
                 json = fetchUpdateJson();
             } catch (Exception e) {
-                if (manual) runOnUiThread(() -> toast("检查更新失败：" + e.getMessage()
-                        + "\n可换个网络（如流量/WiFi）再试"));
+                if (busy != null) runOnUiThread(busy::dismiss);
+                if (manual) {
+                    runOnUiThread(() -> toast("检查更新失败：" + msgOf(e)
+                            + "\n可换个网络（如流量/WiFi）再试"));
+                    return;
+                }
+                // 自动检查第一次失败时，过 6 秒再补一次（常见于刚开 App 网络还没连上）
+                if (autoRetry < 1) {
+                    autoRetry++;
+                    new Handler(Looper.getMainLooper())
+                            .postDelayed(this::checkUpdate, 6000);
+                }
                 return;
             }
+            autoRetry = 0;
+            if (busy != null) runOnUiThread(busy::dismiss);
             try {
                 JSONObject root = new JSONObject(json);
                 int remoteCode = root.optInt("versionCode", 0);
@@ -929,23 +970,71 @@ public class MainActivity extends Activity {
                 final int code = remoteCode;
                 runOnUiThread(() -> showUpdateDialog(remoteName, log, apkUrl, code));
             } catch (Exception e) {
-                if (manual) runOnUiThread(() -> toast("更新信息解析失败：" + e.getMessage()));
+                if (manual) runOnUiThread(() -> toast("更新信息解析失败：" + msgOf(e)));
             }
         }).start();
     }
 
-    /** 依次尝试多个更新源，任一成功即返回 */
+    private String msgOf(Throwable t) {
+        String m = t.getMessage();
+        return (m == null || m.length() == 0) ? t.getClass().getSimpleName() : m;
+    }
+
+    /** 几个更新源同时请求，谁先拿到有效内容就用谁；单个源卡住也不会拖慢整体 */
     private String fetchUpdateJson() throws Exception {
-        Exception last = null;
-        for (String u : UPDATE_URLS) {
-            try {
-                String s = fetchUrlText(u);
-                if (s != null && s.trim().startsWith("{")) return s;
-            } catch (Exception e) {
-                last = e;
-            }
+        final long stamp = System.currentTimeMillis();
+        final ExecutorService pool = Executors.newFixedThreadPool(UPDATE_URLS.length);
+        final LinkedBlockingQueue<Object> done = new LinkedBlockingQueue<>();
+        for (final String u : UPDATE_URLS) {
+            pool.execute(() -> {
+                try {
+                    // 加时间戳，绕开 CDN 缓存，刚发布的新版本也能立刻读到
+                    String s = fetchTextFast(u + (u.contains("?") ? "&" : "?") + "t=" + stamp);
+                    if (s != null && s.trim().startsWith("{")) done.offer(s);
+                    else done.offer(new Exception("返回内容异常"));
+                } catch (Exception e) {
+                    done.offer(e);
+                }
+            });
         }
-        throw last != null ? last : new Exception("所有更新源都无法访问");
+        String result = null;
+        Exception last = null;
+        int failed = 0;
+        final long deadline = System.currentTimeMillis() + 7000;
+        while (failed < UPDATE_URLS.length) {
+            long left = deadline - System.currentTimeMillis();
+            if (left <= 0) break;
+            Object o = done.poll(left, TimeUnit.MILLISECONDS);
+            if (o == null) break;
+            if (o instanceof String) {
+                result = (String) o;
+                break;
+            }
+            last = (Exception) o;
+            failed++;
+        }
+        pool.shutdownNow();
+        if (result == null) throw (last != null ? last : new Exception("连接超时"));
+        return result;
+    }
+
+    /** 轻量取文本：超时短，边读边断，避免一个坏源拖住整个检查 */
+    private String fetchTextFast(String link) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(link).openConnection();
+        conn.setConnectTimeout(4000);
+        conn.setReadTimeout(4000);
+        conn.setRequestProperty("Cache-Control", "no-cache");
+        try {
+            BufferedReader br = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), "UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+            br.close();
+            return sb.toString();
+        } finally {
+            conn.disconnect();
+        }
     }
 
     private void showUpdateDialog(String remoteName, String log, String apkUrl, int remoteCode) {
@@ -961,19 +1050,165 @@ public class MainActivity extends Activity {
         b.show();
     }
 
-    private void downloadUpdate(String url) {
-        try {
-            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
-            req.setTitle("维护记录更新");
-            req.setDescription("正在下载新版本");
-            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-            req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "weixiu-update.apk");
-            DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-            dm.enqueue(req);
-            toast("已开始下载，完成后点通知安装");
-        } catch (Exception e) {
-            toast("下载失败：" + e.getMessage());
+    /** App 内下载，下完直接弹系统安装界面，不用再去通知栏 */
+    private void downloadUpdate(final String url) {
+        final Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(round(Color.WHITE, 14));
+        box.setPadding(dp(18), dp(16), dp(18), dp(16));
+
+        final TextView tv = new TextView(this);
+        tv.setText("正在下载更新…0%");
+        tv.setTextSize(13);
+        tv.setTextColor(TEXT);
+        box.addView(tv);
+
+        final ProgressBar pb = new ProgressBar(this, null,
+                android.R.attr.progressBarStyleHorizontal);
+        pb.setMax(100);
+        pb.setProgress(0);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(8));
+        plp.topMargin = dp(12);
+        box.addView(pb, plp);
+
+        TextView tip = new TextView(this);
+        tip.setText("下完会自动弹出安装界面");
+        tip.setTextSize(11);
+        tip.setTextColor(LIGHT);
+        tip.setPadding(0, dp(8), 0, 0);
+        box.addView(tip);
+
+        dlg.setContentView(box);
+        dlg.setCancelable(true);
+        final boolean[] cancelled = {false};
+        dlg.setOnCancelListener(d -> cancelled[0] = true);
+        Window w = dlg.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.78f),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
         }
+        dlg.show();
+
+        new Thread(() -> {
+            final File out = new File(getCacheDir(), "weixiu-update.apk");
+            HttpURLConnection conn = null;
+            InputStream in = null;
+            FileOutputStream fos = null;
+            try {
+                conn = (HttpURLConnection) new URL(url).openConnection();
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(20000);
+                conn.setInstanceFollowRedirects(true);
+                final int total = conn.getContentLength();
+                in = conn.getInputStream();
+                fos = new FileOutputStream(out);
+                byte[] buf = new byte[8192];
+                int n, sum = 0, lastShown = -1;
+                while ((n = in.read(buf)) > 0) {
+                    if (cancelled[0]) break;
+                    fos.write(buf, 0, n);
+                    sum += n;
+                    if (total > 0) {
+                        final int pct = (int) (sum * 100L / total);
+                        if (pct != lastShown) {
+                            lastShown = pct;
+                            runOnUiThread(() -> {
+                                pb.setProgress(pct);
+                                tv.setText("正在下载更新…" + pct + "%");
+                            });
+                        }
+                    }
+                }
+                fos.flush();
+                if (cancelled[0]) {
+                    runOnUiThread(() -> toast("已取消下载"));
+                    return;
+                }
+                runOnUiThread(() -> {
+                    dlg.dismiss();
+                    installApk(out);
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    dlg.dismiss();
+                    toast("下载失败：" + msgOf(e) + "，可再点一次「下载更新」");
+                });
+            } finally {
+                try { if (fos != null) fos.close(); } catch (Exception ignored) { }
+                try { if (in != null) in.close(); } catch (Exception ignored) { }
+                if (conn != null) conn.disconnect();
+            }
+        }).start();
+    }
+
+    /** 拉起系统安装界面；没开「安装未知应用」时引导去开 */
+    private void installApk(File apk) {
+        if (!apk.exists() || apk.length() < 1024 * 10) {
+            toast("安装包不完整，请重新点「下载更新」");
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("还差一步")
+                    .setMessage("系统需要允许「维护记录」安装应用。\n点「去开启」，把开关打开后回来再点一次「下载更新」。")
+                    .setPositiveButton("去开启", (d, w) -> {
+                        try {
+                            startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:" + getPackageName())));
+                        } catch (Exception e) {
+                            toast("请到系统设置里打开「安装未知应用」");
+                        }
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+            return;
+        }
+        try {
+            Uri uri = Uri.parse("content://" + APK_AUTHORITY + apk.getAbsolutePath());
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, "application/vnd.android.package-archive");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            toast("打不开安装界面：" + msgOf(e));
+        }
+    }
+
+    /** 小号的「处理中」弹窗 */
+    private Dialog showBusy(String text) {
+        Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setBackground(round(Color.parseColor("#ee000000"), 12));
+        box.setPadding(dp(16), dp(12), dp(16), dp(12));
+        ProgressBar pb = new ProgressBar(this);
+        pb.setIndeterminate(true);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(22), dp(22));
+        box.addView(pb, plp);
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(13);
+        tv.setTextColor(Color.WHITE);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.leftMargin = dp(10);
+        box.addView(tv, tlp);
+        d.setContentView(box);
+        d.setCancelable(false);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setLayout(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        d.show();
+        return d;
     }
 
     /** 下载并解析同事的 JSON（同时兼容共享链接和备份文件两种格式） */
@@ -1713,5 +1948,55 @@ public class MainActivity extends Activity {
 
     private void toast(String msg) {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+    }
+
+    /**
+     * 极简文件共享 Provider：把下载好的 APK 以 content:// 形式交给系统安装器。
+     * 不用 androidx 的 FileProvider，免得再去改 gradle 依赖。
+     */
+    public static class ApkProvider extends ContentProvider {
+
+        @Override
+        public boolean onCreate() {
+            return true;
+        }
+
+        @Override
+        public ParcelFileDescriptor openFile(Uri uri, String mode)
+                throws FileNotFoundException {
+            File f = new File(uri.getPath());
+            return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
+        }
+
+        @Override
+        public Cursor query(Uri uri, String[] projection, String selection,
+                            String[] selectionArgs, String sortOrder) {
+            File f = new File(uri.getPath());
+            String[] cols = {"_display_name", "_size"};
+            MatrixCursor c = new MatrixCursor(cols, 1);
+            c.addRow(new Object[]{f.getName(), f.length()});
+            return c;
+        }
+
+        @Override
+        public String getType(Uri uri) {
+            return "application/vnd.android.package-archive";
+        }
+
+        @Override
+        public Uri insert(Uri uri, ContentValues values) {
+            return null;
+        }
+
+        @Override
+        public int delete(Uri uri, String selection, String[] selectionArgs) {
+            return 0;
+        }
+
+        @Override
+        public int update(Uri uri, ContentValues values, String selection,
+                          String[] selectionArgs) {
+            return 0;
+        }
     }
 }
