@@ -1,6 +1,6 @@
 {
-  "versionCode": 15,
-  "versionName": "2.1.12",
+  "versionCode": 14,
+  "versionName": "2.1.11",
   "apkUrl": "https://github.com/roumo6/weixiu/releases/latest/download/app-debug.apk",
   "updateLog": "修复部分网络下检查不到更新的问题：更新信息增加 jsDelivr 和国内代理备用源；「👥同事」面板新增「检查新版本」，可手动检测并查看当前版本。"
 }
