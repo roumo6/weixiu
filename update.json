@@ -1,6 +1,6 @@
 {
   "versionCode": 9,
   "versionName": "2.1.6",
-  "apkUrl": "https://github.com/roumo6/weixiu/releases/download/v2.1.6/weixiu-v2.1.6.apk",
-  "updateLog": "取消开 App 自动检查更新和自动拉取，改为打开「同事」面板时自动拉取一次。"
+  "apkUrl": "https://github.com/roumo6/weixiu/releases/latest/download/app-debug.apk",
+  "updateLog": "开 App 后台检查新版本，点「下载更新」自动下载安装包；同事记录改为点「👥同事」时拉取一次。"
 }
