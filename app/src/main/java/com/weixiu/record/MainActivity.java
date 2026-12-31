@@ -3,15 +3,20 @@ package com.weixiu.record;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.Dialog;
+import android.app.DownloadManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.net.Uri;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
@@ -30,9 +35,11 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.util.Base64;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.json.JSONTokener;
 
 import java.io.BufferedReader;
 import java.io.InputStream;
@@ -40,6 +47,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -55,6 +63,8 @@ public class MainActivity extends Activity {
 
     private static final int REQ_EXPORT = 200, REQ_IMPORT = 201;
     private static final int PAGE_SIZE = 9;
+    private static final String UPDATE_URL =
+            "https://raw.githubusercontent.com/roumo6/weixiu/main/update.json";
 
     // 原版配色
     private final int BG = Color.parseColor("#f3f6fa");
@@ -97,6 +107,8 @@ public class MainActivity extends Activity {
         trash = Store.load(this, true);
         setContentView(buildUi());
         render();
+        // 启动时不再自动检查更新、不再自动拉取同事记录，
+        // 改为点「👥同事」时自动拉取一次（见 showPeerSheet）
     }
 
     // ==================== 主界面 ====================
@@ -279,6 +291,7 @@ public class MainActivity extends Activity {
 
     // ==================== 列表 ====================
     private void render() {
+        schedulePush();   // 数据一变就排队推送（没配置上传时什么都不做）
         listBox.removeAllViews();
         List<Record> list = new ArrayList<>(records);
         Collections.sort(list, new Comparator<Record>() {
@@ -310,7 +323,7 @@ public class MainActivity extends Activity {
 
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.VERTICAL);
-        left.setPadding(dp(12), dp(10), dp(86), dp(10));
+        left.setPadding(dp(12), dp(10), dp(12), dp(10));
         row.addView(left, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -330,12 +343,15 @@ public class MainActivity extends Activity {
         time.setText(fmt(r.time));
         time.setTextSize(10);
         time.setTextColor(LIGHT);
+        time.setSingleLine(true);                    // 关键：时间只占一行，绝不竖着折行
+        time.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        time.setPadding(dp(6), 0, 0, 0);
         line1.addView(time);
         left.addView(line1);
 
         LinearLayout line2 = new LinearLayout(this);
         line2.setGravity(Gravity.CENTER_VERTICAL);
-        line2.setPadding(0, dp(4), 0, 0);
+        line2.setPadding(0, dp(4), dp(84), 0);
 
         String[] c = villageColor(r.village);
         TextView tag = new TextView(this);
@@ -865,6 +881,337 @@ public class MainActivity extends Activity {
     }
 
     // ==================== 同事（只读查看） ====================
+
+    /** 固定的同事同步地址（填一次就一直记住，比如 NAS 上的 weixiu.json） */
+    private String peerUrl() {
+        return getSharedPreferences("weixiu_store", MODE_PRIVATE).getString("peer_url", "");
+    }
+
+    private void savePeerUrl(String u) {
+        getSharedPreferences("weixiu_store", MODE_PRIVATE).edit().putString("peer_url", u).apply();
+    }
+
+    private void checkUpdate() {
+        new Thread(() -> {
+            try {
+                String json = fetchUrlText(UPDATE_URL);
+                JSONObject root = new JSONObject(json);
+                int remoteCode = root.optInt("versionCode", 0);
+                String remoteName = root.optString("versionName", "");
+                String apkUrl = root.optString("apkUrl", "");
+                String log = root.optString("updateLog", "");
+                if (remoteCode <= BuildConfig.VERSION_CODE || apkUrl.length() == 0) return;
+                runOnUiThread(() -> {
+                    AlertDialog.Builder b = new AlertDialog.Builder(this);
+                    b.setTitle("发现新版本 " + remoteName);
+                    b.setMessage("更新内容：\n" + log);
+                    b.setPositiveButton("下载更新", (d, w) -> downloadUpdate(apkUrl));
+                    b.setNegativeButton("稍后", null);
+                    b.setCancelable(false);
+                    b.show();
+                });
+            } catch (Exception ignored) {
+                // 没有网络或更新文件尚未发布时，不影响正常使用
+            }
+        }).start();
+    }
+
+    private void downloadUpdate(String url) {
+        try {
+            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+            req.setTitle("维护记录更新");
+            req.setDescription("正在下载新版本");
+            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "weixiu-update.apk");
+            DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+            dm.enqueue(req);
+            toast("已开始下载，完成后点通知安装");
+        } catch (Exception e) {
+            toast("下载失败：" + e.getMessage());
+        }
+    }
+
+    /** 下载并解析同事的 JSON（同时兼容共享链接和备份文件两种格式） */
+    private List<Record> fetchPeer(String link) throws Exception {
+        return parsePeer(fetchUrlText(link));
+    }
+
+    /** 直接 URL 取文本（NAS / catbox 这类直链用它） */
+    private String fetchUrlText(String link) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(link).openConnection();
+        conn.setConnectTimeout(8000);
+        conn.setReadTimeout(8000);
+        BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
+        StringBuilder sb = new StringBuilder();
+        String line;
+        while ((line = br.readLine()) != null) sb.append(line);
+        br.close();
+        return sb.toString();
+    }
+
+    /** 用「条数 + 最新时间 + 总上门次数」当指纹，判断同事那边有没有新东西 */
+    private String peerSig(List<Record> list) {
+        long maxT = 0;
+        int visits = 0;
+        for (Record r : list) {
+            if (r.time > maxT) maxT = r.time;
+            visits += r.visits;
+        }
+        return list.size() + "-" + maxT + "-" + visits;
+    }
+
+    /** 开 App 时自动拉一次：优先用 Gitee 私有仓库，没配就用直链 */
+    private void autoPullPeers() {
+        final boolean useApi = hasDownloadCfg();
+        final String link = peerUrl();
+        if (!useApi && link.length() == 0) return;
+        new Thread(() -> {
+            try {
+                String text = useApi
+                        ? giteeGet(cfg("dl_repo"), cfg("dl_path"), cfg("dl_token"))
+                        : fetchUrlText(link);
+                if (text == null || text.length() == 0) return;
+                final List<Record> list = parsePeer(text);
+                final String sig = peerSig(list);
+                final String old = getSharedPreferences("weixiu_store", MODE_PRIVATE)
+                        .getString("peer_sig", "");
+                peerCache = list;
+                runOnUiThread(() -> {
+                    if (!sig.equals(old)) {
+                        getSharedPreferences("weixiu_store", MODE_PRIVATE)
+                                .edit().putString("peer_sig", sig).apply();
+                        if (old.length() > 0) toast("同事记录有更新，共 " + list.size() + " 条");
+                    }
+                });
+            } catch (Exception ignored) {
+                // 没网/NAS 没开就不提示，避免每次开 App 都弹错
+            }
+        }).start();
+    }
+
+    private List<Record> peerCache = new ArrayList<>();
+
+    // ==================== Gitee 私有仓库云同步 ====================
+    // 同事：填了「上传」三项后，每次保存记录自动 PUT 到 Gitee
+    // 自己：填了「下载」三项后，开 App 自动 GET 同事那份
+
+    private String cfg(String k) {
+        return getSharedPreferences("weixiu_store", MODE_PRIVATE).getString(k, "");
+    }
+
+    private void setCfg(String k, String v) {
+        getSharedPreferences("weixiu_store", MODE_PRIVATE).edit().putString(k, v).apply();
+    }
+
+    private String enc(String s) {
+        try {
+            return URLEncoder.encode(s, "UTF-8");
+        } catch (Exception e) {
+            return s;
+        }
+    }
+
+    /** 读取 Gitee 仓库里某个文件的元信息（含 sha 和 base64 内容），读不到返回 null */
+    private JSONObject giteeMeta(String repo, String path, String token) throws Exception {
+        String url = "https://gitee.com/api/v5/repos/" + repo + "/contents/" + enc(path)
+                + "?access_token=" + enc(token) + "&ref=main";
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(10000);
+        c.setReadTimeout(12000);
+        c.setRequestProperty("Accept", "application/json");
+        int code = c.getResponseCode();
+        if (code != 200) {
+            StringBuilder err = new StringBuilder();
+            BufferedReader er = new BufferedReader(
+                    new InputStreamReader(c.getErrorStream(), "UTF-8"));
+            String el;
+            while ((el = er.readLine()) != null) err.append(el);
+            er.close();
+            throw new Exception("HTTP " + code + " " + err);
+        }
+        StringBuilder sb = new StringBuilder();
+        BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
+        String l;
+        while ((l = br.readLine()) != null) sb.append(l);
+        br.close();
+        return new JSONObject(sb.toString());
+    }
+
+    /** 从 Gitee 拉文件正文（解 base64） */
+    private String giteeGet(String repo, String path, String token) throws Exception {
+        JSONObject o = giteeMeta(repo, path, token);
+        if (o == null) return null;
+        String b64 = o.optString("content", "").replaceAll("\\s", "");
+        if (b64.length() == 0) return null;
+        return new String(Base64.decode(b64, Base64.DEFAULT), "UTF-8");
+    }
+
+    /** 写入 Gitee（没有就新建，有就更新） */
+    private void giteePut(String repo, String path, String token, String text) throws Exception {
+        JSONObject meta = giteeMeta(repo, path, token);
+        StringBuilder body = new StringBuilder();
+        body.append("access_token=").append(enc(token));
+        body.append("&content=").append(enc(Base64.encodeToString(text.getBytes("UTF-8"), Base64.NO_WRAP)));
+        body.append("&message=").append(enc("维护记录自动同步 " + fmt(System.currentTimeMillis())));
+        body.append("&branch=").append(enc("main"));
+        String method = "POST";
+        if (meta != null) {
+            body.append("&sha=").append(enc(meta.optString("sha", "")));
+            method = "PUT";
+        }
+        String url = "https://gitee.com/api/v5/repos/" + repo + "/contents/" + enc(path);
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setRequestMethod(method);
+        c.setDoOutput(true);
+        c.setConnectTimeout(10000);
+        c.setReadTimeout(20000);
+        c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+        OutputStream os = c.getOutputStream();
+        os.write(body.toString().getBytes("UTF-8"));
+        os.flush();
+        os.close();
+        int code = c.getResponseCode();
+        if (code != 200 && code != 201) throw new Exception("HTTP " + code);
+    }
+
+    private boolean hasUploadCfg() {
+        return cfg("up_repo").length() > 0 && cfg("up_path").length() > 0 && cfg("up_token").length() > 0;
+    }
+
+    private boolean hasDownloadCfg() {
+        return cfg("dl_repo").length() > 0 && cfg("dl_path").length() > 0 && cfg("dl_token").length() > 0;
+    }
+
+    /** 存完记录后延迟 1.5 秒推一次，避免连续操作时推好几遍 */
+    private void schedulePush() {
+        if (!hasUploadCfg()) return;
+        handler.removeCallbacks(pushTask);
+        handler.postDelayed(pushTask, 1500);
+    }
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable pushTask = new Runnable() {
+        public void run() {
+            new Thread(() -> {
+                try {
+                    final String text = Store.buildBackup(MainActivity.this);
+                    String remote = null;
+                    try {
+                        remote = giteeGet(cfg("up_repo"), cfg("up_path"), cfg("up_token"));
+                    } catch (Exception ignored) {
+                    }
+                    if (remote != null && remote.trim().length() > 0) {
+                        try {
+                            Object remoteJson = new JSONTokener(remote).nextValue();
+                            JSONObject b = new JSONObject(text);
+                            String remoteRecords;
+                            if (remoteJson instanceof JSONObject) {
+                                remoteRecords = String.valueOf(((JSONObject) remoteJson).opt("records"));
+                            } else if (remoteJson instanceof JSONArray) {
+                                remoteRecords = remoteJson.toString();
+                            } else {
+                                remoteRecords = "";
+                            }
+                            if (remoteRecords.equals(String.valueOf(b.opt("records")))) return;
+                        } catch (Exception ignored) {
+                            // 远端格式异常时不要阻止上传
+                        }
+                    }
+                    giteePut(cfg("up_repo"), cfg("up_path"), cfg("up_token"), text);
+                    runOnUiThread(() -> toast("☁ 已同步到 Gitee"));
+                } catch (Exception e) {
+                    String msg = e.getMessage() == null ? e.toString() : e.getMessage();
+                    runOnUiThread(() -> toast("☁ 同步失败：" + msg));
+                }
+            }).start();
+        }
+    };
+
+    /** 云同步设置：上传（同事） + 下载（自己） */
+    private void showSyncConfig() {
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(round(Color.WHITE, 14));
+        box.setPadding(dp(14), dp(14), dp(14), dp(14));
+
+        TextView tip = new TextView(this);
+        tip.setText("仓库填「用户名/仓库名」，文件填 weixiu.json。\n同一个仓库的话，两边填一样就行。");
+        tip.setTextSize(11);
+        tip.setTextColor(LIGHT);
+        box.addView(tip);
+
+        final EditText upRepo = cfgLine(box, "上传·仓库（同事手机填）", cfg("up_repo"), "如 roumo6/weixiu-sync");
+        final EditText upPath = cfgLine(box, "上传·文件", cfg("up_path").length() > 0 ? cfg("up_path") : "weixiu.json", "weixiu.json");
+        final EditText upToken = cfgLine(box, "上传·Token（同事手机填）", cfg("up_token"), "Gitee 私人令牌");
+        final EditText dlRepo = cfgLine(box, "下载·仓库（自己手机填）", cfg("dl_repo"), "同上");
+        final EditText dlPath = cfgLine(box, "下载·文件", cfg("dl_path").length() > 0 ? cfg("dl_path") : "weixiu.json", "weixiu.json");
+        final EditText dlToken = cfgLine(box, "下载·Token（自己手机填）", cfg("dl_token"), "Gitee 私人令牌");
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        Button ok = flatBtn("保存", BLUE);
+        Button no = flatBtn("取消", Color.parseColor("#8892a0"));
+        LinearLayout.LayoutParams l1 = new LinearLayout.LayoutParams(0, dp(44), 1);
+        l1.rightMargin = dp(8);
+        btns.addView(ok, l1);
+        btns.addView(no, new LinearLayout.LayoutParams(0, dp(44), 1));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(12);
+        box.addView(btns, blp);
+
+        ok.setOnClickListener(v -> {
+            setCfg("up_repo", upRepo.getText().toString().trim());
+            setCfg("up_path", upPath.getText().toString().trim());
+            setCfg("up_token", upToken.getText().toString().trim());
+            setCfg("dl_repo", dlRepo.getText().toString().trim());
+            setCfg("dl_path", dlPath.getText().toString().trim());
+            setCfg("dl_token", dlToken.getText().toString().trim());
+            d.dismiss();
+            toast("已保存，正在测试连接…");
+            if (hasDownloadCfg()) autoPullPeers();
+            if (hasUploadCfg()) schedulePush();
+        });
+        no.setOnClickListener(v -> d.dismiss());
+
+        ScrollView sc = new ScrollView(this);
+        sc.addView(box);
+        d.setContentView(sc);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.94f),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+        d.show();
+    }
+
+    /** 设置弹窗里的一行：小标题 + 输入框 */
+    private EditText cfgLine(LinearLayout parent, String label, String value, String hint) {
+        TextView l = new TextView(this);
+        l.setText(label);
+        l.setTextSize(11);
+        l.setTextColor(Color.parseColor("#475467"));
+        l.setPadding(0, dp(8), 0, 0);
+        parent.addView(l);
+        EditText e = new EditText(this);
+        e.setText(value);
+        e.setHint(hint);
+        e.setTextSize(13);
+        e.setSingleLine(true);
+        e.setTextColor(TEXT);
+        e.setHintTextColor(Color.parseColor("#8a94a6"));
+        e.setBackground(border(Color.parseColor("#f9fafb"), Color.parseColor("#d0d5dd"), 8));
+        e.setPadding(dp(10), dp(7), dp(10), dp(7));
+        parent.addView(e, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return e;
+    }
+
+
     private void showPeerSheet() {
         final Dialog dialog = new Dialog(this);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -883,7 +1230,8 @@ public class MainActivity extends Activity {
         head.addView(t);
 
         final EditText url = new EditText(this);
-        url.setHint("共享JSON链接(选填)");
+        url.setHint("同步地址，如 http://192.168.1.10/weixiu.json");
+        url.setText(peerUrl());
         url.setTextSize(12);
         url.setSingleLine(true);
         url.setBackground(round(Color.parseColor("#f9fafb"), 8));
@@ -917,35 +1265,24 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(340)));
 
         TextView note = new TextView(this);
-        note.setText("只读查看：不会改动你自己手机上的记录");
+        note.setText("只读查看：不会改动你自己手机上的记录\n打开这个面板会自动拉取一次，也可点「🔄拉取」手动刷新");
         note.setTextSize(11);
         note.setTextColor(LIGHT);
         note.setPadding(0, dp(10), 0, 0);
         panel.addView(note);
 
-        showPeerEmpty(holder);
+        TextView cloud = new TextView(this);
+        cloud.setText("☁ Gitee 云同步设置（同事自动上传 / 我自动下载）");
+        cloud.setTextSize(12);
+        cloud.setTextColor(BLUE);
+        cloud.setPadding(0, dp(8), 0, 0);
+        cloud.setOnClickListener(v -> showSyncConfig());
+        panel.addView(cloud);
 
-        pull.setOnClickListener(v -> {
-            final String link = url.getText().toString().trim();
-            if (link.length() == 0) { toast("先填共享JSON链接"); return; }
-            toast("正在拉取…");
-            new Thread(() -> {
-                try {
-                    HttpURLConnection conn = (HttpURLConnection) new URL(link).openConnection();
-                    conn.setConnectTimeout(8000);
-                    conn.setReadTimeout(8000);
-                    BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
-                    StringBuilder sb = new StringBuilder();
-                    String line;
-                    while ((line = br.readLine()) != null) sb.append(line);
-                    br.close();
-                    final List<Record> list = parsePeer(sb.toString());
-                    runOnUiThread(() -> fillPeer(holder, list));
-                } catch (Exception e) {
-                    runOnUiThread(() -> toast("拉取失败：链接打不开或不允许读取"));
-                }
-            }).start();
-        });
+        if (peerCache.isEmpty()) showPeerEmpty(holder);
+        else fillPeer(holder, peerCache);
+
+        pull.setOnClickListener(v -> pullPeer(holder, url.getText().toString(), true));
 
         openFile.setOnClickListener(v -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -966,6 +1303,42 @@ public class MainActivity extends Activity {
             w.setDimAmount(0.45f);
         }
         dialog.show();
+        // 打开「同事」面板时自动拉取一次（没配置地址/仓库时静默跳过）
+        pullPeer(holder, url.getText().toString(), false);
+    }
+
+    /**
+     * 拉取同事记录。
+     * @param manual true=点按钮手动拉取（无配置时提示、失败时提示）；false=打开面板自动拉取
+     */
+    private void pullPeer(final LinearLayout holder, final String rawLink, final boolean manual) {
+        final String link = rawLink == null ? "" : rawLink.trim();
+        if (link.length() == 0 && !hasDownloadCfg()) {
+            if (manual) toast("填同步地址，或去「☁ Gitee 云同步设置」配置");
+            return;
+        }
+        if (link.length() > 0) savePeerUrl(link);
+        if (manual) toast("正在拉取…");
+        new Thread(() -> {
+            try {
+                String text = link.length() > 0
+                        ? fetchUrlText(link)
+                        : giteeGet(cfg("dl_repo"), cfg("dl_path"), cfg("dl_token"));
+                if (text == null || text.length() == 0) throw new Exception("empty");
+                final List<Record> list = parsePeer(text);
+                peerCache = list;
+                getSharedPreferences("weixiu_store", MODE_PRIVATE)
+                        .edit().putString("peer_sig", peerSig(list)).apply();
+                runOnUiThread(() -> {
+                    fillPeer(holder, list);
+                    toast("拉到 " + list.size() + " 条");
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> toast(manual
+                        ? "拉取失败：地址或仓库/token 有问题"
+                        : "自动拉取失败，检查网络或同步设置"));
+            }
+        }).start();
     }
 
     private static final int REQ_PEER_FILE = 202;
@@ -973,7 +1346,7 @@ public class MainActivity extends Activity {
 
     private void showPeerEmpty(LinearLayout holder) {
         TextView e = new TextView(this);
-        e.setText("暂无同事记录\n点「🔄拉取」从共享链接获取，或 📥 打开同事发来的备份文件");
+        e.setText("暂无同事记录\n面板打开会自动拉取，也可点「🔄拉取」，或 📥 打开同事发来的备份文件");
         e.setTextSize(13);
         e.setTextColor(LIGHT);
         e.setGravity(Gravity.CENTER);
