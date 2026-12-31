@@ -30,6 +30,32 @@ jobs:
         with:
           gradle-version: '7.6.4'
 
+      # 根目录 build.gradle 只能是「插件声明」；手机上手动上传时很容易把
+      # app/ 下同名文件传到根目录，这里直接规范回去，避免构建失败
+      - name: 修正根目录 build.gradle
+        run: |
+          cat > build.gradle <<'GRADLE'
+          plugins {
+              id 'com.android.application' version '7.4.2' apply false
+          }
+          GRADLE
+          echo "根目录 build.gradle 已规范为插件声明"
+
+      # 版本号核对：app/build.gradle 是出包的版本，update.json 是 App 读到的版本
+      - name: 核对版本号
+        run: |
+          APP_CODE=$(grep -E "^\s*versionCode" app/build.gradle | head -1 | awk '{print $2}')
+          APP_NAME=$(grep -E "^\s*versionName" app/build.gradle | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          echo "出包版本：${APP_CODE} / ${APP_NAME}"
+          if [ -z "$APP_CODE" ]; then
+            echo "::error::app/build.gradle 里没有 versionCode，文件可能传错了位置"; exit 1
+          fi
+          UPD_CODE=$(grep -E '"versionCode"' update.json | head -1 | tr -dc '0-9')
+          echo "update.json 版本：${UPD_CODE}"
+          if [ -n "$UPD_CODE" ] && [ "$APP_CODE" -lt "$UPD_CODE" ]; then
+            echo "::error::app/build.gradle 是 ${APP_CODE}，比 update.json 的 ${UPD_CODE} 还旧，请确认 app/build.gradle 传到了 app/ 目录"; exit 1
+          fi
+
       - name: 编译 APK
         run: gradle assembleDebug --no-daemon
 
