@@ -63,8 +63,13 @@ public class MainActivity extends Activity {
 
     private static final int REQ_EXPORT = 200, REQ_IMPORT = 201;
     private static final int PAGE_SIZE = 9;
-    private static final String UPDATE_URL =
-            "https://raw.githubusercontent.com/roumo6/weixiu/main/update.json";
+    // 更新信息依次尝试：GitHub 原始地址 → jsDelivr CDN → 国内代理（raw 被墙时兜底）
+    private static final String[] UPDATE_URLS = {
+            "https://raw.githubusercontent.com/roumo6/weixiu/main/update.json",
+            "https://cdn.jsdelivr.net/gh/roumo6/weixiu@main/update.json",
+            "https://ghproxy.net/https://raw.githubusercontent.com/roumo6/weixiu/main/update.json",
+            "https://gh-proxy.com/https://raw.githubusercontent.com/roumo6/weixiu/main/update.json"
+    };
 
     // 原版配色
     private final int BG = Color.parseColor("#f3f6fa");
@@ -892,35 +897,68 @@ public class MainActivity extends Activity {
     }
 
     private void checkUpdate() {
+        checkUpdate(false);
+    }
+
+    /** manual=true 时由用户手动点「检查更新」触发，会给出结果提示；自动检查静默失败 */
+    private void checkUpdate(final boolean manual) {
         new Thread(() -> {
+            String json;
             try {
-                String json = fetchUrlText(UPDATE_URL);
+                json = fetchUpdateJson();
+            } catch (Exception e) {
+                if (manual) runOnUiThread(() -> toast("检查更新失败：" + e.getMessage()
+                        + "\n可换个网络（如流量/WiFi）再试"));
+                return;
+            }
+            try {
                 JSONObject root = new JSONObject(json);
                 int remoteCode = root.optInt("versionCode", 0);
                 String remoteName = root.optString("versionName", "");
                 String apkUrl = root.optString("apkUrl", "");
                 String log = root.optString("updateLog", "");
-                if (remoteCode <= BuildConfig.VERSION_CODE || apkUrl.length() == 0) return;
-                // 用户选了「本版不再提示」就跳过这个版本
+                if (remoteCode <= BuildConfig.VERSION_CODE || apkUrl.length() == 0) {
+                    if (manual) runOnUiThread(() ->
+                            toast("已是最新版本 " + BuildConfig.VERSION_NAME));
+                    return;
+                }
+                // 自动检查时，用户选过「本版不再提示」就跳过；手动检查不受此限制
                 int skip = getSharedPreferences("weixiu_store", MODE_PRIVATE)
                         .getInt("skip_ver", 0);
-                if (remoteCode == skip) return;
-                runOnUiThread(() -> {
-                    AlertDialog.Builder b = new AlertDialog.Builder(this);
-                    b.setTitle("发现新版本 " + remoteName);
-                    b.setMessage("更新内容：\n" + log);
-                    b.setPositiveButton("下载更新", (d, w) -> downloadUpdate(apkUrl));
-                    b.setNeutralButton("本版不再提示", (d, w) ->
-                            getSharedPreferences("weixiu_store", MODE_PRIVATE)
-                                    .edit().putInt("skip_ver", remoteCode).apply());
-                    b.setNegativeButton("稍后", null);
-                    b.setCancelable(false);
-                    b.show();
-                });
-            } catch (Exception ignored) {
-                // 没有网络或更新文件尚未发布时，不影响正常使用
+                if (!manual && remoteCode == skip) return;
+                final int code = remoteCode;
+                runOnUiThread(() -> showUpdateDialog(remoteName, log, apkUrl, code));
+            } catch (Exception e) {
+                if (manual) runOnUiThread(() -> toast("更新信息解析失败：" + e.getMessage()));
             }
         }).start();
+    }
+
+    /** 依次尝试多个更新源，任一成功即返回 */
+    private String fetchUpdateJson() throws Exception {
+        Exception last = null;
+        for (String u : UPDATE_URLS) {
+            try {
+                String s = fetchUrlText(u);
+                if (s != null && s.trim().startsWith("{")) return s;
+            } catch (Exception e) {
+                last = e;
+            }
+        }
+        throw last != null ? last : new Exception("所有更新源都无法访问");
+    }
+
+    private void showUpdateDialog(String remoteName, String log, String apkUrl, int remoteCode) {
+        AlertDialog.Builder b = new AlertDialog.Builder(this);
+        b.setTitle("发现新版本 " + remoteName);
+        b.setMessage("更新内容：\n" + log);
+        b.setPositiveButton("下载更新", (d, w) -> downloadUpdate(apkUrl));
+        b.setNeutralButton("本版不再提示", (d, w) ->
+                getSharedPreferences("weixiu_store", MODE_PRIVATE)
+                        .edit().putInt("skip_ver", remoteCode).apply());
+        b.setNegativeButton("稍后", null);
+        b.setCancelable(false);
+        b.show();
     }
 
     private void downloadUpdate(String url) {
@@ -1285,6 +1323,14 @@ public class MainActivity extends Activity {
         cloud.setPadding(0, dp(8), 0, 0);
         cloud.setOnClickListener(v -> showSyncConfig());
         panel.addView(cloud);
+
+        TextView checkUpd = new TextView(this);
+        checkUpd.setText("🔄 检查新版本（当前 v" + BuildConfig.VERSION_NAME + "）");
+        checkUpd.setTextSize(12);
+        checkUpd.setTextColor(BLUE);
+        checkUpd.setPadding(0, dp(8), 0, 0);
+        checkUpd.setOnClickListener(v -> checkUpdate(true));
+        panel.addView(checkUpd);
 
         if (peerCache.isEmpty()) showPeerEmpty(holder);
         else fillPeer(holder, peerCache);
