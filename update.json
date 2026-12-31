@@ -1,6 +1,6 @@
 {
-  "versionCode": 8,
-  "versionName": "2.1.5",
-  "apkUrl": "https://github.com/roumo6/weixiu/releases/download/v2.1.5/weixiu-sync-fix.apk",
-  "updateLog": "修复 Gitee 同步，支持空记录上传和拉取"
+  "versionCode": 9,
+  "versionName": "2.1.6",
+  "apkUrl": "https://github.com/roumo6/weixiu/releases/download/v2.1.6/weixiu-v2.1.6.apk",
+  "updateLog": "取消开 App 自动检查更新和自动拉取，改为打开「同事」面板时自动拉取一次。"
 }
