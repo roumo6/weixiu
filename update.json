@@ -1,6 +1,6 @@
 {
-  "versionCode": 10,
-  "versionName": "2.1.7",
+  "versionCode": 11,
+  "versionName": "2.1.8",
   "apkUrl": "https://github.com/roumo6/weixiu/releases/latest/download/app-debug.apk",
-  "updateLog": "开 App 后台检查新版本，点「下载更新」自动下载安装包；同事记录改为点「👥同事」时拉取一次。"
+  "updateLog": "修复部分网络下检查不到更新的问题：更新信息增加 jsDelivr 和国内代理备用源；「👥同事」面板新增「检查新版本」，可手动检测并查看当前版本。"
 }
