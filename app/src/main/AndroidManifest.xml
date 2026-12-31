@@ -23,5 +23,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- 把下载好的安装包交给系统安装器（App 内直接弹安装） -->
+        <provider
+            android:name="com.weixiu.record.MainActivity$ApkProvider"
+            android:authorities="com.weixiu.record.apk"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>
