@@ -1,0 +1,6 @@
+{
+  "versionCode": 8,
+  "versionName": "2.1.5",
+  "apkUrl": "https://github.com/roumo6/weixiu/releases/download/v2.1.5/weixiu-sync-fix.apk",
+  "updateLog": "修复 Gitee 同步，支持空记录上传和拉取"
+}
