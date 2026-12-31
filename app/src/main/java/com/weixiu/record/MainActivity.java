@@ -107,8 +107,8 @@ public class MainActivity extends Activity {
         trash = Store.load(this, true);
         setContentView(buildUi());
         render();
-        // 启动时不再自动检查更新、不再自动拉取同事记录，
-        // 改为点「👥同事」时自动拉取一次（见 showPeerSheet）
+        // 后台检查新版本（不阻塞界面）；同事记录只在点「👥同事」时拉取
+        checkUpdate();
     }
 
     // ==================== 主界面 ====================
@@ -901,11 +901,18 @@ public class MainActivity extends Activity {
                 String apkUrl = root.optString("apkUrl", "");
                 String log = root.optString("updateLog", "");
                 if (remoteCode <= BuildConfig.VERSION_CODE || apkUrl.length() == 0) return;
+                // 用户选了「本版不再提示」就跳过这个版本
+                int skip = getSharedPreferences("weixiu_store", MODE_PRIVATE)
+                        .getInt("skip_ver", 0);
+                if (remoteCode == skip) return;
                 runOnUiThread(() -> {
                     AlertDialog.Builder b = new AlertDialog.Builder(this);
                     b.setTitle("发现新版本 " + remoteName);
                     b.setMessage("更新内容：\n" + log);
                     b.setPositiveButton("下载更新", (d, w) -> downloadUpdate(apkUrl));
+                    b.setNeutralButton("本版不再提示", (d, w) ->
+                            getSharedPreferences("weixiu_store", MODE_PRIVATE)
+                                    .edit().putInt("skip_ver", remoteCode).apply());
                     b.setNegativeButton("稍后", null);
                     b.setCancelable(false);
                     b.show();
