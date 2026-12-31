@@ -2,13 +2,15 @@ name: 构建 APK
 
 on:
   push:
-    branches: [main, master]
+    branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-24.04
-
     steps:
       - uses: actions/checkout@v5
 
@@ -37,3 +39,15 @@ jobs:
           name: weixiu-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+      # 自动发布到 Releases，App 的「下载更新」从这里取包
+      # 固定地址：releases/latest/download/app-debug.apk，永远是最新一次构建
+      - name: 发布到 Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: 自动构建 ${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
