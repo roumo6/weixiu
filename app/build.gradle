@@ -10,8 +10,8 @@ android {
         applicationId "com.weixiu.record"
         minSdk 24
         targetSdk 33
-        versionCode 13
-        versionName "2.1.10"
+        versionCode 39
+        versionName "2.1.36"
     }
 
     // 固定签名：保证每次自动构建出来的包签名一致，才能覆盖安装、后台更新
@@ -38,4 +38,15 @@ android {
         sourceCompatibility JavaVersion.VERSION_11
         targetCompatibility JavaVersion.VERSION_11
     }
+
+    testOptions {
+        unitTests {
+            includeAndroidResources = true
+        }
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.11.1'
 }
