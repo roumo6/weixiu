@@ -1,0 +1,6 @@
+{
+  "versionCode": 41,
+  "versionName": "2.1.38",
+  "apkUrl": "https://github.com/roumo6/weixiu/releases/latest/download/app-debug.apk",
+  "updateLog": "主界面下拉时顶部浮出小圆点：拖到一定距离变成「松手同步」，松手后列表停住、圆点显示「接收中 ·」，同步完自动收回。"
+}
