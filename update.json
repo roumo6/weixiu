@@ -1,6 +1,6 @@
 {
-  "versionCode": 39,
-  "versionName": "2.1.36",
+  "versionCode": 33,
+  "versionName": "2.1.38",
   "apkUrl": "https://github.com/roumo6/weixiu/releases/latest/download/app-debug.apk",
   "updateLog": "断网时不能新建账号、不能改名、不能添加账号，会直接提示先连网；起名框也写清楚了。网络不好时不会建出一个云端没文件的空账号。"
 }
