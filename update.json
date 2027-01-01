@@ -1,6 +1,6 @@
 {
-  "versionCode": 13,
-  "versionName": "2.1.10",
+  "versionCode": 39,
+  "versionName": "2.1.36",
   "apkUrl": "https://github.com/roumo6/weixiu/releases/latest/download/app-debug.apk",
-  "updateLog": "修复部分网络下检查不到更新的问题：更新信息增加 jsDelivr 和国内代理备用源；「👥同事」面板新增「检查新版本」，可手动检测并查看当前版本。"
+  "updateLog": "断网时不能新建账号、不能改名、不能添加账号，会直接提示先连网；起名框也写清楚了。网络不好时不会建出一个云端没文件的空账号。"
 }
