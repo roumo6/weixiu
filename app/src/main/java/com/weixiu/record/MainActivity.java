@@ -29,6 +29,7 @@ import android.text.InputFilter;
 import android.text.InputType;
 import android.text.TextWatcher;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -138,6 +139,11 @@ public class MainActivity extends Activity {
     private boolean sortByVillage = false;
     private Runnable trashRefresh;
     private String pendingExport;
+    /** 主界面下拉时浮出来的小圆点 */
+    private TextView tvPull;
+    private boolean pulling = false;
+    private ScrollView pullSv;
+    private TextView pullDot;
     private long lastAutoCheck = 0;
     private int autoRetry = 0;
 
@@ -272,6 +278,22 @@ public class MainActivity extends Activity {
         sv.addView(content);
         root.addView(sv, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // ---- 下拉同步的小圆点（像 QQ：拖下来时浮出，松手变「接收中」）----
+        tvPull = new TextView(this);
+        tvPull.setTextSize(12);
+        tvPull.setTextColor(Color.parseColor("#475467"));
+        tvPull.setGravity(Gravity.CENTER);
+        tvPull.setBackground(round(Color.WHITE, 20));
+        tvPull.setPadding(dp(16), dp(9), dp(16), dp(9));
+        tvPull.setText("下拉同步");
+        tvPull.setAlpha(0f);
+        FrameLayout.LayoutParams pullLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pullLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        pullLp.topMargin = dp(10);
+        root.addView(tvPull, pullLp);
+        attachPullToSync(sv, tvPull);
 
         // ---- 右下浮动按钮（📋 复制全部 / 🗑 回收站）----
         floatBar = new LinearLayout(this);
@@ -1781,6 +1803,124 @@ public class MainActivity extends Activity {
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
         }
         if (!isFinishing()) d.show();
+    }
+
+    /** 列表已经在最顶上时，往下拖一把就同步一次：先传自己的，再把云端最新的拉回来 */
+    private void attachPullToSync(final ScrollView sv, final TextView dot) {
+        pullSv = sv;
+        pullDot = dot;
+        final int maxPull = dp(88);      // 最多拉这么高
+        final int armedAt = dp(70);      // 超过就松手同步
+        sv.setOnTouchListener(new View.OnTouchListener() {
+            float startY = -1;
+            boolean armed = false;
+            float lastPull = 0;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                if (pulling) return false;          // 正在同步就别再拉
+                switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        startY = e.getY();
+                        armed = false;
+                        lastPull = 0;
+                        break;
+                    case MotionEvent.ACTION_MOVE:
+                        if (startY < 0) break;
+                        float dy = e.getY() - startY;
+                        if (sv.getScrollY() <= 0 && dy > 0) {
+                            lastPull = Math.min(dy * 0.55f, maxPull);
+                            sv.setTranslationY(lastPull);
+                            dot.setAlpha(Math.min(1f, lastPull / armedAt));
+                            armed = lastPull >= armedAt;
+                            dot.setText(armed ? "松手同步" : "下拉同步");
+                        } else if (lastPull > 0) {
+                            lastPull = 0;
+                            sv.setTranslationY(0);
+                            dot.setAlpha(0f);
+                            armed = false;
+                        }
+                        break;
+                    case MotionEvent.ACTION_CANCEL:
+                        armed = false;
+                    case MotionEvent.ACTION_UP:
+                        if (armed) {
+                            armed = false;
+                            pulling = true;
+                            sv.animate().translationY(dp(64)).setDuration(160).start();
+                            dot.setAlpha(1f);
+                            startPullTicker();
+                            syncNow();
+                        } else {
+                            sv.animate().translationY(0).setDuration(160).start();
+                            dot.animate().alpha(0f).setDuration(160).start();
+                        }
+                        startY = -1;
+                        lastPull = 0;
+                        break;
+                    default:
+                        break;
+                }
+                return false;          // 不拦触摸，滚动手感不变
+            }
+        });
+    }
+
+    private final Handler pullTicker = new Handler(Looper.getMainLooper());
+    private final Runnable pullTick = new Runnable() {
+        private int n = 0;
+        public void run() {
+            if (!pulling || pullDot == null) return;
+            n = (n + 1) % 3;
+            pullDot.setText(n == 0 ? "接收中" : (n == 1 ? "接收中 ·" : "接收中 · ·"));
+            pullTicker.postDelayed(this, 320);
+        }
+    };
+
+    /** 「接收中」后面点点一直动，看起来在干活 */
+    private void startPullTicker() {
+        if (pullDot != null) pullDot.setText("接收中 ·");
+        pullTicker.removeCallbacks(pullTick);
+        pullTicker.postDelayed(pullTick, 320);
+    }
+
+    /** 同步完把下拉的指示收回去 */
+    private void finishPull() {
+        pulling = false;
+        pullTicker.removeCallbacks(pullTick);
+        if (pullSv != null) pullSv.animate().translationY(0).setDuration(180).start();
+        if (pullDot != null) {
+            pullDot.animate().rotation(0f).alpha(0f).setDuration(180).start();
+            pullDot.setText("下拉同步");
+        }
+    }
+
+    /** 下拉同步：上传 + 拉回（两台手机同一个账号靠这个对上） */
+    private void syncNow() {
+        if (!hasSyncCfg() || myFile().length() == 0) {
+            finishPull();
+            if (myName().length() == 0) showNameDialog();
+            return;
+        }
+        final String repo = syncRepo(), token = syncToken(), file = myFile();
+        new Thread(() -> {
+            boolean ok = true;
+            try {
+                mergeSelf(repo, token, file);          // 先把云端自己那份合并回来，防空记录清空
+                giteePut(repo, file, token, myBackup());   // 传上去
+                mergeSelf(repo, token, file);          // 再拉回来（另一台手机传的也能合并）
+                pullEveryone(repo, token, file);       // 顺带刷新同事名单
+            } catch (Exception e) {
+                ok = false;
+            }
+            final boolean good = ok;
+            runOnUiThread(() -> {
+                render();
+                if (peerOpen) setContentView(peerListPage());
+                finishPull();
+                toast(good ? "已同步" : "同步没成功，检查下网络再拉一次");
+            });
+        }).start();
     }
 
     /** 存完记录后延迟 1.5 秒推一次，避免连续操作时推好几遍 */
