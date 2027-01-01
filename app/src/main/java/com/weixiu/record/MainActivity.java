@@ -38,6 +38,7 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -78,6 +79,9 @@ public class MainActivity extends Activity {
 
     private static final int REQ_EXPORT = 200, REQ_IMPORT = 201;
     private static final int PAGE_SIZE = 9;
+    /** 内置的共用仓库和 Token：四个伙计都不用填，装上就能用 */
+    private static final String DEFAULT_REPO = "rou-mo/weixiu-sync";
+    private static final String DEFAULT_TOKEN = "c6165ae2db344a415a735102a4801bcd";
     /** 自己实现的安装包共享通道（不用 androidx，避免动 gradle 依赖） */
     private static final String APK_AUTHORITY = "com.weixiu.record.apk";
     // 更新信息依次尝试：GitHub 原始地址 → jsDelivr CDN → 国内代理（raw 被墙时兜底）
@@ -111,6 +115,19 @@ public class MainActivity extends Activity {
     private int villageColorIdx = 0;
 
     private LinearLayout listBox, floatBar;
+    private TextView tvAvatar, tvMyName;
+    private final java.util.Map<String, List<Record>> peerRecs = new java.util.LinkedHashMap<>();
+    private final java.util.Map<String, List<Record>> peerTrashes = new java.util.LinkedHashMap<>();
+    private final java.util.Map<String, String> peerShare = new java.util.HashMap<>();
+    private final java.util.Map<String, String> peerShareKey = new java.util.HashMap<>();
+    private final java.util.Set<String> peerUnlocked = new java.util.HashSet<>();
+    /** 侧边栏里打了√的同事：只有他们会显示在同事列表 */
+    private final java.util.Set<String> peerChecked = new java.util.LinkedHashSet<>();
+    private String unlockedRaw = "";
+    private String peerViewOwner = "";
+    private boolean peerViewTrash = false;
+    private FrameLayout rootWrap;
+    private View peerOverlay;
     private Button saveFab;
     private EditText etAccount, etPhone, etVillage;
 
@@ -129,9 +146,26 @@ public class MainActivity extends Activity {
         super.onCreate(b);
         records = Store.load(this, false);
         trash = Store.load(this, true);
+        // 之前输对口令解锁过的同事，记住不用再输
+        String ck = cfg("peer_checked");
+        if (ck.length() > 0) {
+            for (String x : ck.split(",")) {
+                x = x.trim();
+                if (x.length() > 0) peerChecked.add(x);
+            }
+        }
+        String un = cfg("peer_unlocked");
+        if (un.length() > 0) {
+            for (String x : un.split(",")) {
+                x = x.trim();
+                if (x.length() > 0) peerUnlocked.add(x);
+            }
+        }
         setContentView(buildUi());
         render();
-        // 自动检查新版本放在 onResume 里统一处理（启动和回到前台都会查）
+        // 第一次打开：先让它给自己起个拼音名字，起完才开始同步
+        new Handler(Looper.getMainLooper()).postDelayed(this::ensureName, 500);
+        new Handler(Looper.getMainLooper()).postDelayed(this::pullOnStart, 1200);
     }
 
     @Override
@@ -159,24 +193,52 @@ public class MainActivity extends Activity {
 
         LinearLayout headTop = new LinearLayout(this);
         headTop.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = new TextView(this);
-        title.setText("📋 维护记录");
-        title.setTextSize(15);
-        title.setTextColor(TEXT);
-        title.setTypeface(null, android.graphics.Typeface.BOLD);
-        headTop.addView(title, new LinearLayout.LayoutParams(0,
+        // QQ 头像式：左边圆形头像（名字首字母），右边我自己的名字，点一下能改名字
+        LinearLayout meBox = new LinearLayout(this);
+        meBox.setOrientation(LinearLayout.HORIZONTAL);
+        meBox.setGravity(Gravity.CENTER_VERTICAL);
+        meBox.setOnClickListener(v -> openSide());   // 点名字/头像：打开侧栏
+        meBox.setOnLongClickListener(v -> {
+            showSyncConfig();      // 长按：改名字
+            return true;
+        });
+
+        tvAvatar = new TextView(this);
+        tvAvatar.setTextSize(15);
+        tvAvatar.setGravity(Gravity.CENTER);
+        meBox.addView(tvAvatar, new LinearLayout.LayoutParams(dp(38), dp(38)));
+
+        LinearLayout nameCol = new LinearLayout(this);
+        nameCol.setOrientation(LinearLayout.VERTICAL);
+        tvMyName = new TextView(this);
+        tvMyName.setTextSize(17);
+        tvMyName.setTypeface(null, android.graphics.Typeface.BOLD);
+        tvMyName.setSingleLine(true);
+        tvMyName.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        nameCol.addView(tvMyName);
+        LinearLayout.LayoutParams nclp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        nclp.leftMargin = dp(8);
+        meBox.addView(nameCol, nclp);
+        headTop.addView(meBox, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        tvMyName.setOnClickListener(v -> openSide());
+        tvMyName.setOnLongClickListener(v -> {
+            showSyncConfig();       // 长按名字：改名字
+            return true;
+        });
+        tvAvatar.setOnClickListener(v -> openSide());
+        updateAvatar();
 
         Button peerBtn = smallBtn("👥同事");
         peerBtn.setOnClickListener(v -> showPeerSheet());
         headTop.addView(peerBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
 
-        Button helpBtn = smallBtn("肉馍📖说明");
+        Button helpBtn = miniBtn("📖");
         helpBtn.setOnClickListener(v -> showHelp());
-        LinearLayout.LayoutParams hbp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
-        hbp.leftMargin = dp(8);
+        LinearLayout.LayoutParams hbp = new LinearLayout.LayoutParams(dp(32), dp(30));
+        hbp.leftMargin = dp(4);
         headTop.addView(helpBtn, hbp);
         head.addView(headTop, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -246,6 +308,7 @@ public class MainActivity extends Activity {
         slp.bottomMargin = dp(24);
         root.addView(saveFab, slp);
 
+        rootWrap = root;
         return root;
     }
 
@@ -269,6 +332,33 @@ public class MainActivity extends Activity {
             hideKeyboard();
             return true;
         });
+    }
+
+    /** 点输入框以外的空白处：收起键盘、清掉焦点（等于保存这一条） */
+    /** 这一下是不是点在右下角那个💾保存键上（点它不算点空白，不然按钮会在手指按下的瞬间消失） */
+    private boolean onSaveFab(float rawX, float rawY) {
+        if (saveFab == null || saveFab.getVisibility() != View.VISIBLE) return false;
+        int[] loc = new int[2];
+        saveFab.getLocationOnScreen(loc);
+        return rawX >= loc[0] && rawX <= loc[0] + saveFab.getWidth()
+                && rawY >= loc[1] && rawY <= loc[1] + saveFab.getHeight();
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+        if (ev.getAction() == android.view.MotionEvent.ACTION_DOWN
+                && !onSaveFab(ev.getRawX(), ev.getRawY())) {
+            View v = getCurrentFocus();
+            if (v instanceof EditText) {
+                android.graphics.Rect r = new android.graphics.Rect();
+                v.getGlobalVisibleRect(r);
+                if (!r.contains((int) ev.getRawX(), (int) ev.getRawY())) {
+                    v.clearFocus();
+                    hideKeyboard();
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev);
     }
 
     private void hideKeyboard() {
@@ -472,7 +562,6 @@ public class MainActivity extends Activity {
             Store.save(this, false, records);
             clearInput();
             render();
-            toast("记录已更新，第" + hit.visits + "次上门");
             return;
         }
 
@@ -492,7 +581,6 @@ public class MainActivity extends Activity {
             Store.save(this, true, trash);
             clearInput();
             render();
-            toast("从回收站恢复，第" + back.visits + "次上门");
             return;
         }
 
@@ -502,7 +590,6 @@ public class MainActivity extends Activity {
         Store.save(this, false, records);
         clearInput();
         render();
-        toast("新增客户记录");
     }
 
     private boolean sameNumber(Record r, List<String> nums) {
@@ -561,7 +648,6 @@ public class MainActivity extends Activity {
             Store.save(this, false, records);
             render();
             d.dismiss();
-            toast("修改已保存");
         });
         no.setOnClickListener(x -> d.dismiss());
 
@@ -630,7 +716,6 @@ public class MainActivity extends Activity {
                     Store.save(this, false, records);
                     Store.save(this, true, trash);
                     render();
-                    toast("已移入回收站");
                 })
                 .setNegativeButton("取消", null).show();
     }
@@ -863,7 +948,6 @@ public class MainActivity extends Activity {
                         Store.save(MainActivity.this, true, trash);
                         render();
                         trashRefresh.run();
-                        toast("已恢复到列表");
                     });
                     item.addView(restore, new LinearLayout.LayoutParams(dp(30), dp(30)));
 
@@ -874,7 +958,6 @@ public class MainActivity extends Activity {
                                 trash.remove(r);
                                 Store.save(MainActivity.this, true, trash);
                                 trashRefresh.run();
-                                toast("已永久删除");
                             })
                             .setNegativeButton("取消", null).show());
                     LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(30), dp(30));
@@ -1240,18 +1323,17 @@ public class MainActivity extends Activity {
         return list.size() + "-" + maxT + "-" + visits;
     }
 
-    /** 开 App 时自动拉一次：优先用 Gitee 私有仓库，没配就用直链 */
+    /** 后台拉一次所有人的记录（没配置就什么都不做） */
     private void autoPullPeers() {
-        final boolean useApi = hasDownloadCfg();
+        final boolean useApi = hasSyncCfg();
         final String link = peerUrl();
         if (!useApi && link.length() == 0) return;
         new Thread(() -> {
             try {
-                String text = useApi
-                        ? giteeGet(cfg("dl_repo"), cfg("dl_path"), cfg("dl_token"))
-                        : fetchUrlText(link);
-                if (text == null || text.length() == 0) return;
-                final List<Record> list = parsePeer(text);
+                final List<Record> list = useApi
+                        ? pullEveryone(syncRepo(), syncToken(), myFile())
+                        : parsePeer(fetchUrlText(link));
+                if (list == null) return;
                 final String sig = peerSig(list);
                 final String old = getSharedPreferences("weixiu_store", MODE_PRIVATE)
                         .getString("peer_sig", "");
@@ -1271,16 +1353,204 @@ public class MainActivity extends Activity {
 
     private List<Record> peerCache = new ArrayList<>();
 
-    // ==================== Gitee 私有仓库云同步 ====================
-    // 同事：填了「上传」三项后，每次保存记录自动 PUT 到 Gitee
-    // 自己：填了「下载」三项后，开 App 自动 GET 同事那份
+    // ==================== Gitee 私有仓库云同步（多人共用一个仓库） ====================
+    // 规则：每人只写自己名字的 json（kunpeng.json / yupeng.json …），
+    // 拉取时把仓库里所有人的 json 合起来看，每条记录都标着是谁上传的。
+
+    /** 口令（至少6位）只存哈希，云端 json 里也只放哈希，不存明文 */
+    private static String hash(String s) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(s.getBytes("UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : d) sb.append(String.format("%02x", b));
+            return sb.toString();
+        } catch (Exception e) {
+            return String.valueOf(s.hashCode());
+        }
+    }
+
+    /** 现在有没有网。没网就别让人新建/改名，免得本地起了名字云端却没文件 */
+    private boolean offline() {
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                    getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            android.net.NetworkInfo ni = cm.getActiveNetworkInfo();
+            return ni == null || !ni.isConnected();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private String myPwdHash() {
+        return cfg("sync_pwd");
+    }
+
+    /** 我的密码明文（本机也留一份，方便写进云端给别人看） */
+    private String myPwdText() {
+        return cfg("sync_pwd_text");
+    }
+
+    /** 设置我的密码：哈希 + 明文都存 */
+    private void setMyPwd(final String plain) {
+        setCfg("sync_pwd", hash(plain));
+        setCfg("sync_pwd_text", plain);
+    }
+
+    /** 输入的密码是不是我现在这个密码（老的只有哈希也认） */
+    private boolean isMyPwd(final String in) {
+        if (in == null || in.length() == 0) return false;
+        String t = myPwdText();
+        if (t.length() > 0) return in.equals(t);
+        return myPwdHash().length() > 0 && hash(in).equals(myPwdHash());
+    }
+
+    /** 云端这个账号的密码是不是 in：pwd 是明文就比明文，是老的 64 位哈希就比哈希 */
+    private boolean cloudPwdOk(final JSONObject o, final String in, final String knownHash) {
+        String text = o.optString("pwd_text", "");      // 过渡版本写过的字段，读到也认
+        if (text.length() > 0) {
+            if (in != null && in.length() > 0) return text.equals(in);
+            return knownHash.length() > 0 && hash(text).equals(knownHash);
+        }
+        String p = o.optString("pwd", "");
+        if (p.length() == 0) return true;                                  // 老账号没设过密码
+        boolean hex = p.matches("[0-9a-f]{64}");
+        if (hex) {
+            if (in != null && in.length() > 0) return p.equals(hash(in));
+            return knownHash.length() == 0 || p.equals(knownHash);
+        }
+        if (in != null && in.length() > 0) return p.equals(in);             // 明文直接比
+        return knownHash.length() == 0 || hash(p).equals(knownHash);
+    }
+
+    /** 我的备份内容（带 owner + pwd 哈希） */
+    private String myBackup() throws Exception {
+        JSONObject o = new JSONObject(Store.buildBackup(this, myName()));
+        // pwd 就一份：知道明文就写明文（别人在 Gitee 上直接能看到、照着输），
+        // 老账号暂时不知道明文就仍写哈希，改一次密码就会变成明文
+        String pt = myPwdText();
+        String h = myPwdHash();
+        if (pt.length() > 0) o.put("pwd", pt);
+        else if (h.length() > 0) o.put("pwd", h);
+        String sk = cfg("share_key");
+        if (sk.length() > 0) {
+            o.put("share", hash(sk));      // 老版本认这个哈希
+            o.put("share_key", sk);        // 新版本直接显示 6 位数字
+        } else {
+            String sh = cfg("share_pwd");  // 老配置里只有哈希，先沿用
+            if (sh.length() > 0) o.put("share", sh);
+        }
+        return o.toString(2);
+    }
+
+    /** 云端某个名字的文件是否被占用：null=没人用；""=能用；否则返回占用原因 */
+    private String nameTaken(String nm, String pwd) {
+        try {
+            String old = giteeGet(syncRepo(), nm + ".json", syncToken());
+            if (old == null || old.trim().length() == 0) return null;
+            JSONObject o = new JSONObject(old);
+            String p = o.optString("pwd", "");
+            String pt = o.optString("pwd_text", "");
+            if (p.length() == 0 && pt.length() == 0) return null;   // 老文件没设密码，允许接管
+            if (cloudPwdOk(o, pwd, "")) return null;                // 密码对得上，是自己
+            return "taken";
+        } catch (Exception e) {
+            return "offline";                           // 真连不上：不许新建，别建出个云端没文件的空账号
+        }
+    }
+
+    /** 头像和名字（QQ 那种：圆形头像里放名字首字母） */
+    private void updateAvatar() {
+        if (tvAvatar == null || tvMyName == null) return;
+        String n = myName();
+        if (n.length() > 0) {
+            tvAvatar.setText(n.substring(0, 1).toUpperCase());
+            tvAvatar.setTextColor(Color.WHITE);
+            tvAvatar.setBackground(round(BLUE, 100));
+            tvMyName.setText(n);
+            tvMyName.setTextColor(TEXT);
+        } else {
+            tvAvatar.setText("?");
+            tvAvatar.setTextColor(Color.WHITE);
+            tvAvatar.setBackground(round(Color.parseColor("#c0c7d2"), 100));
+            tvMyName.setText("");
+            tvMyName.setTextColor(LIGHT);
+        }
+    }
+
+    /** 删除 Gitee 上的某个文件（改名时清理旧文件用） */
+    private void giteeDel(String repo, String path, String token) throws Exception {
+        JSONObject meta = giteeMeta(repo, path, token);
+        if (meta == null) return;
+        String sha = meta.optString("sha", "");
+        if (sha.length() == 0) return;
+        String url = "https://gitee.com/api/v5/repos/" + repo + "/contents/" + enc(path)
+                + "?access_token=" + enc(token) + "&sha=" + enc(sha)
+                + "&message=" + enc("改名清理旧文件 " + path);
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setRequestMethod("DELETE");
+        c.setConnectTimeout(10000);
+        c.setReadTimeout(15000);
+        int code = c.getResponseCode();
+        if (code != 200 && code != 204) throw new Exception("HTTP " + code);
+    }
 
     private String cfg(String k) {
-        return getSharedPreferences("weixiu_store", MODE_PRIVATE).getString(k, "");
+        String v = getSharedPreferences("weixiu_store", MODE_PRIVATE).getString(k, "");
+        return v == null ? "" : v;
     }
 
     private void setCfg(String k, String v) {
         getSharedPreferences("weixiu_store", MODE_PRIVATE).edit().putString(k, v).apply();
+    }
+
+    /** 名字只留字母数字下划线横线，全小写：填「Kun Peng」也会变成 kunpeng */
+    private String safeName(String n) {
+        if (n == null) return "";
+        n = n.trim().toLowerCase(Locale.US);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n.length(); i++) {
+            char ch = n.charAt(i);
+            if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+                    || ch == '_' || ch == '-') sb.append(ch);
+        }
+        return sb.toString();
+    }
+
+    /** 我的名字（拼音），没填就从旧配置里的文件名反推 */
+    private String myName() {
+        String n = cfg("sync_name");
+        if (n.length() == 0) {
+            String old = cfg("up_path");
+            if (old.endsWith(".json")) n = old.substring(0, old.length() - 5);
+            if ("weixiu".equals(safeName(n))) n = "";   // 旧版共用的那个文件不算名字
+        }
+        return safeName(n);
+    }
+
+    /** 我上传的文件名，比如 kunpeng.json */
+    private String myFile() {
+        String n = myName();
+        return n.length() == 0 ? "" : n + ".json";
+    }
+
+    private String syncRepo() {
+        String r = cfg("sync_repo");
+        if (r.length() == 0) r = cfg("up_repo").length() > 0 ? cfg("up_repo") : cfg("dl_repo");
+        if (r.length() == 0) r = DEFAULT_REPO;
+        return r.trim();
+    }
+
+    private String syncToken() {
+        String t = cfg("sync_token");
+        if (t.length() == 0) t = cfg("up_token").length() > 0 ? cfg("up_token") : cfg("dl_token");
+        if (t.length() == 0) t = DEFAULT_TOKEN;
+        return t.trim();
+    }
+
+    private boolean hasSyncCfg() {
+        return syncRepo().length() > 0 && syncToken().length() > 0 && myFile().length() > 0;
     }
 
     private String enc(String s) {
@@ -1293,6 +1563,9 @@ public class MainActivity extends Activity {
 
     /** 读取 Gitee 仓库里某个文件的元信息（含 sha 和 base64 内容），读不到返回 null */
     private JSONObject giteeMeta(String repo, String path, String token) throws Exception {
+        if (path == null) path = "";
+        path = path.trim();
+        if (path.length() == 0) return null;      // 没有文件名就别去要元信息（会返回目录列表）
         String url = "https://gitee.com/api/v5/repos/" + repo + "/contents/" + enc(path)
                 + "?access_token=" + enc(token) + "&ref=main";
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
@@ -1300,6 +1573,7 @@ public class MainActivity extends Activity {
         c.setReadTimeout(12000);
         c.setRequestProperty("Accept", "application/json");
         int code = c.getResponseCode();
+        if (code == 404 || code == 400) return null;   // 文件还不存在，当成新建
         if (code != 200) {
             StringBuilder err = new StringBuilder();
             BufferedReader er = new BufferedReader(
@@ -1314,7 +1588,30 @@ public class MainActivity extends Activity {
         String l;
         while ((l = br.readLine()) != null) sb.append(l);
         br.close();
-        return new JSONObject(sb.toString());
+        String body = sb.toString().trim();
+        if (body.length() == 0 || body.startsWith("[")) return null;   // 拿到的是目录列表，不是文件
+        return new JSONObject(body);
+    }
+
+    /** 列出仓库根目录下的文件（返回 JSONArray，失败抛异常） */
+    private JSONArray giteeList(String repo, String token) throws Exception {
+        String url = "https://gitee.com/api/v5/repos/" + repo + "/contents/"
+                + "?access_token=" + enc(token) + "&ref=main";
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(10000);
+        c.setReadTimeout(12000);
+        c.setRequestProperty("Accept", "application/json");
+        int code = c.getResponseCode();
+        if (code == 404) return new JSONArray();       // 空仓库
+        if (code != 200) throw new Exception("HTTP " + code);
+        StringBuilder sb = new StringBuilder();
+        BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
+        String l;
+        while ((l = br.readLine()) != null) sb.append(l);
+        br.close();
+        String body = sb.toString().trim();
+        if (body.startsWith("[")) return new JSONArray(body);
+        return new JSONArray();
     }
 
     /** 从 Gitee 拉文件正文（解 base64） */
@@ -1354,17 +1651,141 @@ public class MainActivity extends Activity {
         if (code != 200 && code != 201) throw new Exception("HTTP " + code);
     }
 
-    private boolean hasUploadCfg() {
-        return cfg("up_repo").length() > 0 && cfg("up_path").length() > 0 && cfg("up_token").length() > 0;
+    /** 第一次打开时，先给自己起个拼音名字，起完才会同步 */
+    private void ensureName() {
+        if (myName().length() > 0) return;
+        showNameDialog();
     }
 
-    private boolean hasDownloadCfg() {
-        return cfg("dl_repo").length() > 0 && cfg("dl_path").length() > 0 && cfg("dl_token").length() > 0;
+    /** 起名字：拼音名字 + 至少 6 位口令（防止别人用同一个名字顶掉你的文件） */
+    private void showNameDialog() {
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(round(Color.WHITE, 14));
+        box.setPadding(dp(16), dp(16), dp(16), dp(16));
+
+        TextView title = new TextView(this);
+        title.setText("给自己起个名字");
+        title.setTextSize(17);
+        title.setTextColor(TEXT);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        box.addView(title);
+
+        final EditText et = new EditText(this);
+        et.setHint("名字：拼音，如 kunpeng");
+        et.setTextSize(15);
+        et.setSingleLine(true);
+        et.setTextColor(TEXT);
+        et.setHintTextColor(Color.parseColor("#8a94a6"));
+        et.setBackground(border(Color.parseColor("#f9fafb"), Color.parseColor("#d0d5dd"), 8));
+        et.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        elp.topMargin = dp(12);
+        box.addView(et, elp);
+
+        final EditText etPwd = new EditText(this);
+        etPwd.setHint("口令：至少 6 位");
+        etPwd.setTextSize(15);
+        etPwd.setSingleLine(true);
+        etPwd.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        etPwd.setTextColor(TEXT);
+        etPwd.setHintTextColor(Color.parseColor("#8a94a6"));
+        etPwd.setBackground(border(Color.parseColor("#f9fafb"), Color.parseColor("#d0d5dd"), 8));
+        etPwd.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        plp.topMargin = dp(10);
+        box.addView(etPwd, plp);
+
+        TextView pick = new TextView(this);
+        pick.setText("已有账号？点这里，输账号和密码登录");
+        pick.setTextSize(12);
+        pick.setTextColor(BLUE);
+        pick.setPadding(dp(2), dp(10), dp(2), dp(2));
+        box.addView(pick);
+
+        Button ok = flatBtn("保存并开始同步", BLUE);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
+        blp.topMargin = dp(14);
+        box.addView(ok, blp);
+
+        pick.setOnClickListener(v -> {
+            d.dismiss();
+            showAddAccountDialog();
+        });
+
+        TextView netNote = new TextView(this);
+        netNote.setText("断网时不能新建账号：先连上网络再点保存");
+        netNote.setTextSize(11);
+        netNote.setTextColor(Color.parseColor("#98a2b3"));
+        netNote.setPadding(dp(2), dp(8), dp(2), 0);
+        box.addView(netNote);
+
+        ok.setOnClickListener(v -> {
+            final String nm = safeName(et.getText().toString());
+            final String pwd = etPwd.getText().toString().trim();
+            if (nm.length() == 0) {
+                toast("名字要用拼音字母，比如 kunpeng");
+                return;
+            }
+            if (pwd.length() < 6) {
+                toast("口令至少 6 位");
+                return;
+            }
+            if (offline()) {
+                toast("现在没网，连上网络才能新建账号");
+                return;
+            }
+            ok.setEnabled(false);
+            ok.setText("正在核对…");
+            new Thread(() -> {
+                final String taken = nameTaken(nm, pwd);
+                runOnUiThread(() -> {
+                    ok.setEnabled(true);
+                    ok.setText("保存并开始同步");
+                    if ("offline".equals(taken)) {
+                        toast("连不上云端，网络不好先别新建，免得建出个空账号");
+                        return;
+                    }
+                    if ("taken".equals(taken)) {
+                        toast("「" + nm + "」已经有人用了：口令对不上，换个名字");
+                        return;
+                    }
+                    setCfg("sync_name", nm);
+                    setCfg("sync_pwd", hash(pwd));
+                    setCfg("sync_pwd_text", pwd);
+                    updateAvatar();
+                    d.dismiss();
+                    toast("好，以后你上传的是 " + nm + ".json");
+                    if (peerOpen) {
+                        setContentView(peerListPage());
+                    } else {
+                        autoPullPeers();
+                    }
+                    schedulePush();
+                });
+            }).start();
+        });
+
+        d.setContentView(box);
+        d.setCancelable(false);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.88f),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        }
+        if (!isFinishing()) d.show();
     }
 
     /** 存完记录后延迟 1.5 秒推一次，避免连续操作时推好几遍 */
     private void schedulePush() {
-        if (!hasUploadCfg()) return;
+        if (!hasSyncCfg()) return;
         handler.removeCallbacks(pushTask);
         handler.postDelayed(pushTask, 1500);
     }
@@ -1374,11 +1795,30 @@ public class MainActivity extends Activity {
         public void run() {
             new Thread(() -> {
                 try {
-                    final String text = Store.buildBackup(MainActivity.this);
+                    final String repo = syncRepo(), file = myFile(), token = syncToken();
+                    // 没起名字 / 没配仓库时直接不推，免得拿空路径去请求变成奇怪报错
+                    if (file.length() == 0 || repo.length() == 0 || token.length() == 0) return;
+                    // 第一次上传前先拉自己那份合并，免得空记录把云端清掉
+                    if (!selfLoaded) {
+                        selfLoaded = true;
+                        if (mergeSelf(repo, token, file)) runOnUiThread(MainActivity.this::render);
+                    }
+                    final String text = myBackup();
                     String remote = null;
                     try {
-                        remote = giteeGet(cfg("up_repo"), cfg("up_path"), cfg("up_token"));
+                        remote = giteeGet(repo, file, token);
                     } catch (Exception ignored) {
+                    }
+                    // 底线：本地一条记录都没有时，绝不用空文件盖掉云端（以前就是这么把大家记录清掉的）
+                    boolean localEmpty;
+                    synchronized (MainActivity.this) {
+                        localEmpty = records.isEmpty() && trash.isEmpty();
+                    }
+                    if (localEmpty) {
+                        if (remote == null || remoteHasData(remote)) {
+                            if (mergeSelf(repo, token, file)) runOnUiThread(MainActivity.this::render);
+                            return;
+                        }
                     }
                     if (remote != null && remote.trim().length() > 0) {
                         try {
@@ -1397,17 +1837,1290 @@ public class MainActivity extends Activity {
                             // 远端格式异常时不要阻止上传
                         }
                     }
-                    giteePut(cfg("up_repo"), cfg("up_path"), cfg("up_token"), text);
-                    runOnUiThread(() -> toast("☁ 已同步到 Gitee"));
+                    giteePut(repo, file, token, text);
                 } catch (Exception e) {
-                    String msg = e.getMessage() == null ? e.toString() : e.getMessage();
-                    runOnUiThread(() -> toast("☁ 同步失败：" + msg));
+                    runOnUiThread(() -> toast("☁ 同步没成功，检查下网络；改一次记录会再自动上传"));
                 }
             }).start();
         }
     };
 
-    /** 云同步设置：上传（同事） + 下载（自己） */
+    /** 云端那份里到底有没有记录（用来判断能不能用空文件覆盖它） */
+    private boolean remoteHasData(String remote) {
+        try {
+            Object j = new JSONTokener(remote).nextValue();
+            JSONObject o = j instanceof JSONObject ? (JSONObject) j : new JSONObject();
+            JSONArray a = o.optJSONArray("records");
+            JSONArray b = o.optJSONArray("trash");
+            return (a != null && a.length() > 0) || (b != null && b.length() > 0);
+        } catch (Exception e) {
+            return true;   // 看不懂就当有内容，宁可不传
+        }
+    }
+
+    /** 上传/首次登录前，先把自己云端那份拉回来并进本地，防止空记录覆盖云端 */
+    private volatile boolean selfLoaded = false;
+
+    private boolean mergeSelf(String repo, String token, String file) {
+        try {
+            String remote = giteeGet(repo, file, token);
+            if (remote == null || remote.trim().length() == 0) return false;
+            List<Record> rc = parsePeer(remote);
+            List<Record> rt = parsePeerTrash(remote);
+            boolean changed = false;
+            synchronized (this) {
+                Map<String, Boolean> have = new HashMap<>();
+                for (Record r : records) have.put(join(r.allNumbers()) + "|" + r.time, true);
+                for (Record r : rc) {
+                    String k = join(r.allNumbers()) + "|" + r.time;
+                    if (have.containsKey(k)) continue;
+                    r.owner = "";
+                    records.add(r);
+                    have.put(k, true);
+                    changed = true;
+                }
+                Map<String, Boolean> haveT = new HashMap<>();
+                for (Record r : trash) haveT.put(join(r.allNumbers()) + "|" + r.time, true);
+                for (Record r : rt) {
+                    String k = join(r.allNumbers()) + "|" + r.time;
+                    if (haveT.containsKey(k)) continue;
+                    trash.add(r);
+                    haveT.put(k, true);
+                    changed = true;
+                }
+                if (changed) {
+                    Store.save(MainActivity.this, false, records);
+                    Store.save(MainActivity.this, true, trash);
+                }
+            }
+            return changed;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 启动时先拉一次：自己的记录补回本地 + 同事名单出来 */
+    private void pullOnStart() {
+        if (!hasSyncCfg() || myFile().length() == 0) return;
+        new Thread(() -> {
+            final String repo = syncRepo(), token = syncToken(), file = myFile();
+            if (mergeSelf(repo, token, file)) runOnUiThread(MainActivity.this::render);
+            selfLoaded = true;
+            try {
+                pullEveryone(repo, token, file);
+                runOnUiThread(() -> {
+                    if (peerOpen) setContentView(peerListPage());
+                });
+            } catch (Exception ignored) {
+            }
+        }).start();
+    }
+
+    /** 把仓库里所有人的 json 合起来（跳过我自己那份），每条标上是谁的 */
+    private List<Record> pullEveryone(String repo, String token, String selfFile) throws Exception {
+        JSONArray arr = giteeList(repo, token);
+        List<Record> all = new ArrayList<>();
+        List<String> loaded = new ArrayList<>();
+        peerRecs.clear();
+        peerTrashes.clear();
+        peerShare.clear();
+        peerShareKey.clear();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject f = arr.optJSONObject(i);
+            if (f == null) continue;
+            if (!"file".equals(f.optString("type", ""))) continue;
+            String name = f.optString("name", "");
+            if (!name.endsWith(".json")) continue;
+            if (name.equals(selfFile)) continue;
+            if (name.equals("weixiu.json")) continue;   // 旧版大家共用的那个文件，不再当一个人
+            try {
+                String text = giteeGet(repo, name, token);
+                if (text == null || text.length() == 0) continue;
+                List<Record> part = parsePeer(text);
+                String owner = name.substring(0, name.length() - 5);
+                try {
+                    JSONObject root = new JSONObject(text);
+                    String o = safeName(root.optString("owner", ""));
+                    if (o.length() > 0) owner = o;
+                } catch (Exception ignored) {
+                }
+                final String who = owner;
+                // 名字空的才跳过；数字名（1.json / 2.json）也是正经账号
+                if (who.length() == 0) continue;
+                List<Record> mine = new ArrayList<>();
+                for (Record r : part) {
+                    r.owner = who;
+                    mine.add(r);
+                    all.add(r);
+                }
+                peerRecs.put(who, dedupe(mine));
+                peerTrashes.put(who, parsePeerTrash(text));
+                try {
+                    JSONObject rt = new JSONObject(text);
+                    peerShare.put(who, rt.optString("share", ""));
+                    String rk = rt.optString("share_key", "");
+                    peerShareKey.put(who, rk);
+                    // 同事改过密钥才需要重新输；没改就一直是解锁状态
+                    String old = cfg("peer_key_" + who);
+                    if (rk.length() > 0 && old.length() > 0 && !old.equals(rk)
+                            && peerUnlocked.remove(who)) {
+                        StringBuilder ub = new StringBuilder();
+                        for (String x : peerUnlocked) {
+                            if (ub.length() > 0) ub.append(",");
+                            ub.append(x);
+                        }
+                        setCfg("peer_unlocked", ub.toString());
+                    }
+                    if (rk.length() > 0) setCfg("peer_key_" + who, rk);
+                } catch (Exception ignored) {
+                    peerShare.put(who, "");
+                    peerShareKey.put(who, "");
+                }
+                loaded.add(who);
+            } catch (Exception ignored) {
+                // 某个人的文件坏了不影响其他人
+            }
+        }
+        peerOwners = loaded;
+        return dedupe(all);
+    }
+
+    /** 去掉重复（同号码同时间），并按时间倒序 */
+    private List<Record> dedupe(List<Record> list) {
+        List<Record> out = new ArrayList<>();
+        Map<String, Boolean> seen = new HashMap<>();
+        for (Record r : list) {
+            String key = join(r.allNumbers()) + "|" + r.time;
+            if (seen.containsKey(key)) continue;
+            seen.put(key, true);
+            out.add(r);
+        }
+        Collections.sort(out, (a, b) -> Long.compare(b.time, a.time));
+        return out;
+    }
+
+    /** 上次拉到的人名，用来生成筛选标签 */
+    private List<String> peerOwners = new ArrayList<>();
+    /** 云端真实存在的账号名（新装也能拉，用于账号列表） */
+    private final List<String> accountNames = new ArrayList<>();
+    /** 同事面板当前筛选的人（空=全部） */
+    private String peerFilter = "";
+
+    /** 点头像弹出「我的」：改名字、检查更新都放这里 */
+    /** 左上角头像打开侧边栏：勾选同事 + 分享口令 + 检查更新 */
+    private void openSide() {
+        setContentView(sidePage());
+        // 进侧栏顺手拉一次最新的同事名单，免得「全部」还是旧的
+        if (hasSyncCfg()) {
+            pullAllAsync(() -> {
+                if (!peerOpen) setContentView(sidePage());
+            });
+        }
+    }
+
+    private View sidePage() {
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.parseColor("#66000000"));
+        root.setOnClickListener(v -> closeSide());
+
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackgroundColor(Color.WHITE);
+        panel.setPadding(dp(14), dp(14), dp(10), dp(12));
+        panel.setClickable(true);   // 点面板本身不关
+        int pw = (int) (getResources().getDisplayMetrics().widthPixels * 0.84f);
+        root.addView(panel, new FrameLayout.LayoutParams(pw,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // ---- 顶部：小头像 + 小名字（点名字改名字） ----
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView avatar = new TextView(this);
+        String n = myName();
+        avatar.setText(n.length() > 0 ? n.substring(0, 1).toUpperCase() : "?");
+        avatar.setTextSize(15);
+        avatar.setGravity(Gravity.CENTER);
+        avatar.setTextColor(Color.WHITE);
+        avatar.setBackground(round(n.length() > 0 ? BLUE : Color.parseColor("#c0c7d2"), 100));
+        top.addView(avatar, new LinearLayout.LayoutParams(dp(38), dp(38)));
+
+        LinearLayout nameCol = new LinearLayout(this);
+        nameCol.setOrientation(LinearLayout.VERTICAL);
+        TextView nm = new TextView(this);
+        nm.setText(n.length() > 0 ? n : "还没起名字");
+        nm.setTextSize(14);
+        nm.setTypeface(null, android.graphics.Typeface.BOLD);
+        nm.setTextColor(TEXT);
+        nameCol.addView(nm);
+        TextView f = new TextView(this);
+        f.setText(n.length() > 0 ? "点名字可改" : "点这里起名字");
+        f.setTextSize(10);
+        f.setTextColor(LIGHT);
+        nameCol.addView(f);
+        LinearLayout.LayoutParams nclp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        nclp.leftMargin = dp(10);
+        top.addView(nameCol, nclp);
+
+        TextView closeX = miniBtn("✕");
+        closeX.setOnClickListener(v -> closeSide());
+        top.addView(closeX, new LinearLayout.LayoutParams(dp(28), dp(28)));
+        panel.addView(top);
+        // 点名字/头像：改名字
+        View.OnClickListener editName = v -> showSyncConfig();
+        nm.setOnClickListener(editName);
+        avatar.setOnClickListener(editName);
+
+        // ---- 全部：勾选谁，同事列表里就只显示谁 ----
+        TextView sec = new TextView(this);
+        sec.setText("全部");
+        sec.setTextSize(12);
+        sec.setTextColor(LIGHT);
+        sec.setPadding(dp(4), dp(14), dp(4), dp(4));
+        panel.addView(sec);
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout nameList = new LinearLayout(this);
+        nameList.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(nameList);
+        panel.addView(sv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        fillSideList(nameList);
+
+        // ---- 最底：检查新版本 ----
+        TextView upd = sideRow("🔄 检查新版本（v" + BuildConfig.VERSION_NAME + "）");
+        upd.setOnClickListener(v -> checkUpdate(true));
+        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ulp.topMargin = dp(10);
+        panel.addView(upd, ulp);
+
+        // ---- 分享密钥 + 刷新（刷新要验当前密码） ----
+        LinearLayout shareRow = new LinearLayout(this);
+        shareRow.setOrientation(LinearLayout.HORIZONTAL);
+        shareRow.setGravity(Gravity.CENTER_VERTICAL);
+        shareRow.setBackground(round(Color.parseColor("#f6f8fb"), 10));
+        shareRow.setPadding(dp(8), dp(10), dp(8), dp(10));
+        LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        shLp.topMargin = dp(8);
+        shareRow.setLayoutParams(shLp);
+
+        TextView share = new TextView(this);
+        share.setText(shareKeyLine());
+        share.setTextSize(13);
+        share.setTextColor(TEXT);
+        shareRow.addView(share, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView refresh = new TextView(this);
+        refresh.setText("刷新");
+        refresh.setTextSize(12);
+        refresh.setTextColor(BLUE);
+        refresh.setPadding(dp(8), dp(2), dp(4), dp(2));
+        shareRow.addView(refresh);
+        panel.addView(shareRow);
+
+        share.setOnClickListener(v -> copyShareKey());
+        refresh.setOnClickListener(v -> refreshShareKey());
+
+
+        // ---- 最底：账号那一行（像豆包那样：头像 + 名字 › + 🔒 + ⚙）----
+        View line = new View(this);
+        line.setBackgroundColor(Color.parseColor("#e4e7ec"));
+        LinearLayout.LayoutParams lineLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        lineLp.topMargin = dp(10);
+        panel.addView(line, lineLp);
+
+        LinearLayout acctBar = new LinearLayout(this);
+        acctBar.setOrientation(LinearLayout.HORIZONTAL);
+        acctBar.setGravity(Gravity.CENTER_VERTICAL);
+        acctBar.setPadding(dp(2), dp(10), dp(2), dp(2));
+
+        LinearLayout who = new LinearLayout(this);
+        who.setOrientation(LinearLayout.HORIZONTAL);
+        who.setGravity(Gravity.CENTER_VERTICAL);
+        TextView av = new TextView(this);
+        String cur = myName();
+        av.setText(cur.length() > 0 ? cur.substring(0, 1).toUpperCase() : "?");
+        av.setTextSize(14);
+        av.setGravity(Gravity.CENTER);
+        av.setTextColor(Color.WHITE);
+        av.setBackground(round(cur.length() > 0 ? BLUE : Color.parseColor("#c0c7d2"), 100));
+        who.addView(av, new LinearLayout.LayoutParams(dp(34), dp(34)));
+
+        TextView whoName = new TextView(this);
+        whoName.setText(cur.length() > 0 ? cur : "点这里登录");
+        whoName.setTextSize(14);
+        whoName.setTextColor(TEXT);
+        LinearLayout.LayoutParams wnp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        wnp.leftMargin = dp(10);
+        who.addView(whoName, wnp);
+
+        TextView chev = new TextView(this);
+        chev.setText("›");
+        chev.setTextSize(18);
+        chev.setTextColor(Color.parseColor("#c0c7d2"));
+        chev.setPadding(dp(2), 0, dp(8), 0);
+        who.addView(chev);
+
+        who.setOnClickListener(v -> showAccountSwitcher());
+        acctBar.addView(who, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button lock = miniBtn("🔒");
+        lock.setOnClickListener(v -> showChangePwdDialog());
+        acctBar.addView(lock, new LinearLayout.LayoutParams(dp(34), dp(34)));
+
+        Button gear = miniBtn("⚙");
+        gear.setOnClickListener(v -> showSettingsSheet());
+        LinearLayout.LayoutParams gearLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        gearLp.leftMargin = dp(2);
+        acctBar.addView(gear, gearLp);
+        panel.addView(acctBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return root;
+    }
+
+    /** 侧边栏里的同事勾选列表：点一下勾上（设了口令要先输），再点取消 */
+    private void fillSideList(LinearLayout list) {
+        list.removeAllViews();
+        List<String> people = new ArrayList<>(peerOwners);
+        if (people.isEmpty()) {
+            TextView e = new TextView(this);
+            e.setText("还没拉到同事\n点主界面「👥同事」里的拉取");
+            e.setTextSize(12);
+            e.setTextColor(LIGHT);
+            e.setPadding(dp(4), dp(10), dp(4), dp(10));
+            list.addView(e);
+            return;
+        }
+        for (final String who : people) {
+            if (who.equals(myName())) continue;
+            final boolean checked = peerChecked.contains(who);
+            boolean locked = hasShare(who) && !peerUnlocked.contains(who);
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(4), dp(12), dp(4), dp(12));
+            row.setBackground(round(Color.parseColor("#f6f8fb"), 10));
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.topMargin = dp(6);
+            row.setLayoutParams(rlp);
+
+            TextView t = new TextView(this);
+            t.setText((locked ? "🔒 " : "") + who);
+            t.setTextSize(14);
+            t.setTextColor(TEXT);
+            row.addView(t, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            final TextView mark = new TextView(this);
+            mark.setText(checked ? "✓" : "○");
+            mark.setTextSize(15);
+            mark.setTextColor(checked ? BLUE : Color.parseColor("#c0c7d2"));
+            mark.setGravity(Gravity.CENTER);
+            row.addView(mark, new LinearLayout.LayoutParams(dp(28), dp(28)));
+
+            row.setOnClickListener(v -> {
+                if (peerChecked.contains(who)) {
+                    peerChecked.remove(who);
+                    mark.setText("○");
+                    mark.setTextColor(Color.parseColor("#c0c7d2"));
+                    saveChecked();
+                    return;
+                }
+                if (hasShare(who) && !peerUnlocked.contains(who)) {
+                    askShare(who, () -> {
+                        peerChecked.add(who);
+                        saveChecked();
+                        mark.setText("✓");
+                        mark.setTextColor(BLUE);
+                        toast("已添加 " + who);
+                    });
+                } else {
+                    peerChecked.add(who);
+                    saveChecked();
+                    mark.setText("✓");
+                    mark.setTextColor(BLUE);
+                    toast("已添加 " + who);
+                }
+            });
+            list.addView(row);
+        }
+    }
+
+    private void saveChecked() {
+        StringBuilder sb = new StringBuilder();
+        for (String x : peerChecked) {
+            if (sb.length() > 0) sb.append(",");
+            sb.append(x);
+        }
+        setCfg("peer_checked", sb.toString());
+    }
+
+    /** 关侧边栏回主界面 */
+    private void closeSide() {
+        setContentView(buildUi());
+        render();
+    }
+
+    /** 侧栏小框里的输入框：一整行 */
+    private EditText sideInput(String hint, String text, boolean pwd) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setText(text);
+        e.setTextSize(14);
+        e.setSingleLine(true);
+        e.setTextColor(TEXT);
+        e.setHintTextColor(Color.parseColor("#8a94a6"));
+        e.setBackground(border(Color.WHITE, Color.parseColor("#d0d5dd"), 8));
+        e.setPadding(dp(10), dp(6), dp(10), dp(6));
+        e.setInputType(pwd
+                ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
+                : InputType.TYPE_CLASS_TEXT);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
+        lp.topMargin = dp(6);
+        e.setLayoutParams(lp);
+        return e;
+    }
+
+    /** 侧栏小蓝按钮（切换 / 保存） */
+    private TextView sideTextBtn(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(13);
+        tv.setTextColor(Color.WHITE);
+        tv.setGravity(Gravity.CENTER);
+        tv.setBackground(round(BLUE, 8));
+        return tv;
+    }
+
+    /** 刷新分享密钥：先验当前密码，对了才换新的 6 位数字 */
+    private void refreshShareKey() {
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(round(Color.WHITE, 14));
+        box.setPadding(dp(16), dp(16), dp(16), dp(16));
+
+        TextView t = new TextView(this);
+        t.setText("刷新分享密钥");
+        t.setTextSize(16);
+        t.setTextColor(TEXT);
+        t.setTypeface(null, android.graphics.Typeface.BOLD);
+        box.addView(t);
+
+        TextView tip = new TextView(this);
+        tip.setText("换一串新的 6 位数字，旧的马上作废。先输当前密码。");
+        tip.setTextSize(11);
+        tip.setTextColor(LIGHT);
+        tip.setPadding(0, dp(4), 0, dp(2));
+        box.addView(tip);
+
+        final EditText et = cfgLine(box, "当前密码", "", "就是登录口令");
+        et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        Button ok = flatBtn("刷新", BLUE);
+        Button no = flatBtn("取消", Color.parseColor("#8892a0"));
+        LinearLayout.LayoutParams l1 = new LinearLayout.LayoutParams(0, dp(44), 1);
+        l1.rightMargin = dp(8);
+        btns.addView(ok, l1);
+        btns.addView(no, new LinearLayout.LayoutParams(0, dp(44), 1));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(12);
+        box.addView(btns, blp);
+
+        ok.setOnClickListener(v -> {
+            String pwd = et.getText().toString().trim();
+            if (!isMyPwd(pwd)) {
+                toast("当前密码不对");
+                return;
+            }
+            String k = genKey();
+            setCfg("share_key", k);
+            setCfg("share_pwd", "");
+            schedulePush();
+            d.dismiss();
+            setContentView(sidePage());
+        });
+        no.setOnClickListener(v -> d.dismiss());
+
+        d.setContentView(box);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.9f),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        d.show();
+    }
+
+    /** 侧栏那个框里的两个小按钮：换账号 / 密码 */
+    private TextView acctBtn(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(13);
+        tv.setTextColor(TEXT);
+        tv.setGravity(Gravity.CENTER);
+        tv.setLineSpacing(dp(2), 1f);
+        tv.setBackground(round(Color.WHITE, 10));
+        return tv;
+    }
+
+    /** 侧边栏里的一行 */
+    private TextView sideRow(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(13);
+        tv.setTextColor(TEXT);
+        tv.setPadding(dp(8), dp(12), dp(8), dp(12));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(6);
+        tv.setLayoutParams(lp);
+        tv.setBackground(round(Color.parseColor("#f6f8fb"), 10));
+        return tv;
+    }
+
+    /** 分享密钥：6 位随机数字，明文显示给伙计 */
+    private void showShareKeyDialog() {
+        String cur = cfg("share_key");
+        if (cur.length() == 0 && cfg("share_pwd").length() == 0) cur = genKey();  // 没有就先给一个
+        final String startKey = cur;
+        setCfg("share_key", startKey);
+        setCfg("share_pwd", "");
+
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(round(Color.WHITE, 14));
+        box.setPadding(dp(16), dp(16), dp(16), dp(16));
+
+        TextView t = new TextView(this);
+        t.setText("分享密钥");
+        t.setTextSize(16);
+        t.setTextColor(TEXT);
+        t.setTypeface(null, android.graphics.Typeface.BOLD);
+        box.addView(t);
+
+        final TextView num = new TextView(this);
+        num.setText(startKey.length() > 0 ? startKey : "未设");
+        num.setTextSize(34);
+        num.setGravity(Gravity.CENTER);
+        num.setTextColor(BLUE);
+        num.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
+        num.setPadding(0, dp(14), 0, dp(6));
+        box.addView(num, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        final TextView tip = new TextView(this);
+        tip.setText("伙计在「全部」里勾你的时候，要输这 6 位数字才能看你的记录。\n把这串数字发到群里就行。");
+        tip.setTextSize(12);
+        tip.setTextColor(LIGHT);
+        tip.setGravity(Gravity.CENTER);
+        tip.setLineSpacing(dp(3), 1f);
+        box.addView(tip);
+
+        LinearLayout b1 = new LinearLayout(this);
+        b1.setOrientation(LinearLayout.HORIZONTAL);
+        Button again = flatBtn("换一个新的", BLUE);
+        Button copy = flatBtn("复制", Color.parseColor("#475467"));
+        LinearLayout.LayoutParams c1 = new LinearLayout.LayoutParams(0, dp(44), 1);
+        c1.rightMargin = dp(8);
+        b1.addView(again, c1);
+        b1.addView(copy, new LinearLayout.LayoutParams(0, dp(44), 1));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(14);
+        box.addView(b1, blp);
+
+        TextView cancelKey = new TextView(this);
+        cancelKey.setText("不要密钥了（谁都能看我的记录）");
+        cancelKey.setTextSize(12);
+        cancelKey.setTextColor(Color.parseColor("#8892a0"));
+        cancelKey.setGravity(Gravity.CENTER);
+        cancelKey.setPadding(0, dp(12), 0, dp(4));
+        box.addView(cancelKey);
+
+        Button close = flatBtn("关闭", Color.parseColor("#8892a0"));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
+        clp.topMargin = dp(6);
+        box.addView(close, clp);
+
+        again.setOnClickListener(v -> {
+            String k = genKey();
+            setCfg("share_key", k);
+            setCfg("share_pwd", "");
+            num.setText(k);
+            tip.setText("已经换成新的了，旧的作废。\n把这 6 位数字发给伙计（他们再勾你要重新输）。");
+            schedulePush();
+        });
+        copy.setOnClickListener(v -> {
+            String k = cfg("share_key");
+            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                    getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null && k.length() > 0) {
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("分享密钥", k));
+                toast("已复制：" + k);
+            }
+        });
+        cancelKey.setOnClickListener(v -> {
+            setCfg("share_key", "");
+            setCfg("share_pwd", "");
+            num.setText("未设");
+            tip.setText("已经取消，现在谁都能看你的记录。想再加点上面「换一个新的」。");
+            schedulePush();
+        });
+        close.setOnClickListener(v -> d.dismiss());
+
+        d.setOnDismissListener(x -> setContentView(sidePage()));
+        d.setContentView(box);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.88f),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        d.show();
+    }
+
+    /** 随机 6 位数字（100000~999999，不会出现开头是 0 的看错问题） */
+    private String genKey() {
+        return String.valueOf(100000 + new java.util.Random().nextInt(900000));
+    }
+
+    /** 改密码（3图那种）：🔑 改密码 / 老密码一行 / 新密码+保存一行 */
+    private void showChangePwdDialog() {
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(round(Color.WHITE, 14));
+        box.setPadding(dp(14), dp(12), dp(14), dp(12));
+
+        TextView t = new TextView(this);
+        t.setText("🔑 改密码");
+        t.setTextSize(14);
+        t.setTextColor(Color.parseColor("#475467"));
+        box.addView(t);
+
+        final EditText oldEt = sideInput("老密码", "", true);
+        box.addView(oldEt);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        final EditText newEt = sideInput("新密码（至少 6 位）", "", true);
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+        nlp.topMargin = dp(6);
+        row.addView(newEt, nlp);
+
+        Button ok = new Button(this);
+        ok.setText("保存");
+        ok.setTextSize(14);
+        ok.setTextColor(Color.WHITE);
+        ok.setAllCaps(false);
+        ok.setBackground(round(BLUE, 8));
+        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(dp(82), dp(40));
+        olp.leftMargin = dp(8);
+        olp.topMargin = dp(6);
+        row.addView(ok, olp);
+        box.addView(row);
+
+        ok.setOnClickListener(v -> {
+            String o1 = oldEt.getText().toString().trim();
+            String n1 = newEt.getText().toString().trim();
+            if (myPwdHash().length() == 0) {
+                toast("还没设过密码，先用头像里的「添加账号」重新登");
+                return;
+            }
+            if (!isMyPwd(o1)) {
+                toast("老密码不对");
+                return;
+            }
+            if (n1.length() < 6) {
+                toast("新密码至少 6 位");
+                return;
+            }
+            setMyPwd(n1);
+            setCfg("acct_pwd_" + myName(), hash(n1));
+            schedulePush();
+            d.dismiss();
+        });
+
+        d.setContentView(box);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.92f),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+        d.show();
+    }
+
+    // ==================== 账号切换 / 设置 ====================
+
+    /** 点头像：底下弹出账号列表（和豆包那个一样），点谁切谁，底下能添加账号 */
+    private void showAccountSwitcher() {
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout sheet = new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setBackground(round(Color.WHITE, 16));
+        sheet.setPadding(dp(16), dp(8), dp(16), dp(16));
+
+        LinearLayout handle = new LinearLayout(this);
+        handle.setGravity(Gravity.CENTER);
+        View bar = new View(this);
+        bar.setBackground(round(Color.parseColor("#e4e7ec"), 3));
+        handle.addView(bar, new LinearLayout.LayoutParams(dp(40), dp(5)));
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(14));
+        hlp.bottomMargin = dp(6);
+        sheet.addView(handle, hlp);
+
+        TextView title = new TextView(this);
+        title.setText("切换账号");
+        title.setTextSize(16);
+        title.setTextColor(TEXT);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        title.setPadding(dp(4), dp(6), dp(4), dp(8));
+        sheet.addView(title);
+
+        final LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        sheet.addView(body);
+        fillAccountRows(body, d);
+
+        d.setContentView(sheet);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setGravity(Gravity.BOTTOM);
+            w.setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.96f),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        d.show();
+    }
+
+    /** 账号列表内容：家里的账号 + 云端所有账号 + 最底「添加账号」 */
+    private void fillAccountRows(LinearLayout body, final Dialog d) {
+        java.util.LinkedHashSet<String> people = new java.util.LinkedHashSet<>();
+        if (myName().length() > 0) people.add(myName());
+        for (String x : addedAccounts()) if (x.length() > 0) people.add(x);
+        body.removeAllViews();
+        if (people.size() <= 1) {
+            TextView e = new TextView(this);
+            e.setText("还没有加过账号，点下面「添加账号」输一次账号密码就能登");
+            e.setTextSize(12);
+            e.setTextColor(LIGHT);
+            e.setPadding(dp(4), dp(8), dp(4), dp(8));
+            body.addView(e);
+        }
+        for (final String who : people) {
+            body.addView(accountRow(who, who.equals(myName()), v -> {
+                if (who.equals(myName())) {
+                    d.dismiss();
+                    return;
+                }
+                d.dismiss();
+                switchToAccount(who);
+            }));
+        }
+        body.addView(accountRow("＋ 添加账号", false, v -> {
+            d.dismiss();
+            showAddAccountDialog();
+        }, true));
+    }
+
+    /** 这台手机上加过的账号（记住过密码的才算） */
+    private List<String> addedAccounts() {
+        List<String> out = new ArrayList<>();
+        java.util.Map<String, ?> all = getSharedPreferences("weixiu_store", MODE_PRIVATE).getAll();
+        for (String k : all.keySet()) {
+            if (!k.startsWith("acct_pwd_")) continue;
+            Object v = all.get(k);
+            String who = k.substring("acct_pwd_".length());
+            if (who.length() > 0 && v instanceof String && ((String) v).length() > 0) out.add(who);
+        }
+        java.util.Collections.sort(out);
+        return out;
+    }
+
+    /** 云端仓库里所有 xxx.json 的账号名（不需要先起名字） */
+    private List<String> remoteAccountNames() {
+        List<String> out = new ArrayList<>();
+        try {
+            JSONArray arr = giteeList(syncRepo(), syncToken());
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject f = arr.optJSONObject(i);
+                if (f == null) continue;
+                String n = f.optString("name", "");
+                if (!n.endsWith(".json")) continue;
+                String who = safeName(n.substring(0, n.length() - 5));
+                if (who.length() > 0) out.add(who);
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    /** 账号列表里的一行：圆圈头像 + 名字 + ✓ */
+    private View accountRow(String who, boolean checked, View.OnClickListener click) {
+        return accountRow(who, checked, click, false);
+    }
+
+    private View accountRow(final String who, boolean checked,
+                            View.OnClickListener click, boolean isAdd) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(4), dp(10), dp(4), dp(10));
+
+        TextView av = new TextView(this);
+        if (isAdd) {
+            av.setText("＋");
+            av.setTextColor(Color.parseColor("#475467"));
+            av.setBackground(round(Color.parseColor("#eef2f7"), 100));
+        } else {
+            String n = who == null ? "" : who;
+            av.setText(n.length() > 0 ? n.substring(0, 1).toUpperCase() : "?");
+            av.setTextColor(Color.WHITE);
+            av.setBackground(round(Color.parseColor("#8fb4ea"), 100));
+        }
+        av.setTextSize(14);
+        av.setGravity(Gravity.CENTER);
+        row.addView(av, new LinearLayout.LayoutParams(dp(40), dp(40)));
+
+        TextView nm = new TextView(this);
+        nm.setText(who);
+        nm.setTextSize(15);
+        nm.setTextColor(TEXT);
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        nlp.leftMargin = dp(12);
+        row.addView(nm, nlp);
+
+        if (!isAdd) {
+            TextView mark = new TextView(this);
+            mark.setText(checked ? "✓" : "○");
+            mark.setTextSize(16);
+            mark.setTextColor(checked ? Color.parseColor("#101828") : Color.parseColor("#d0d5dd"));
+            mark.setGravity(Gravity.CENTER);
+            row.addView(mark, new LinearLayout.LayoutParams(dp(28), dp(28)));
+        }
+        row.setOnClickListener(click);
+        return row;
+    }
+
+    /** 切到某个账号前先要他的密码 */
+    private void askPwdThenSwitch(final String who) {
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(round(Color.WHITE, 14));
+        box.setPadding(dp(16), dp(16), dp(16), dp(16));
+
+        TextView t = new TextView(this);
+        t.setText("切到 " + who + "：输一下他的密码");
+        t.setTextSize(15);
+        t.setTextColor(TEXT);
+        t.setTypeface(null, android.graphics.Typeface.BOLD);
+        box.addView(t);
+
+        final EditText et = sideInput("密码（至少 6 位）", "", true);
+        box.addView(et);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        Button ok = flatBtn("切换", BLUE);
+        Button no = flatBtn("取消", Color.parseColor("#8892a0"));
+        LinearLayout.LayoutParams l1 = new LinearLayout.LayoutParams(0, dp(42), 1);
+        l1.rightMargin = dp(8);
+        row.addView(ok, l1);
+        row.addView(no, new LinearLayout.LayoutParams(0, dp(42), 1));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(10);
+        box.addView(row, blp);
+
+        ok.setOnClickListener(v -> {
+            String pwd = et.getText().toString().trim();
+            if (pwd.length() < 6) {
+                toast("密码至少 6 位");
+                return;
+            }
+            d.dismiss();
+            doSwitchAccount(who, pwd);
+        });
+        no.setOnClickListener(v -> d.dismiss());
+
+        d.setContentView(box);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.9f),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        d.show();
+    }
+
+    /** 添加账号：填个名字和密码，就是登到那个账号（没有这个文件就用这名字新建） */
+    private void showAddAccountDialog() {
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(round(Color.WHITE, 14));
+        box.setPadding(dp(16), dp(16), dp(16), dp(16));
+
+        TextView t = new TextView(this);
+        t.setText("添加账号");
+        t.setTextSize(16);
+        t.setTextColor(TEXT);
+        t.setTypeface(null, android.graphics.Typeface.BOLD);
+        box.addView(t);
+
+        final EditText nm = sideInput("账号（拼音，如 kunpeng）", "", false);
+        box.addView(nm);
+        final EditText pw = sideInput("密码（至少 6 位）", "", true);
+        box.addView(pw);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        Button ok = flatBtn("登录", BLUE);
+        Button no = flatBtn("取消", Color.parseColor("#8892a0"));
+        LinearLayout.LayoutParams l1 = new LinearLayout.LayoutParams(0, dp(42), 1);
+        l1.rightMargin = dp(8);
+        row.addView(ok, l1);
+        row.addView(no, new LinearLayout.LayoutParams(0, dp(42), 1));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(10);
+        box.addView(row, blp);
+
+        ok.setOnClickListener(v -> {
+            String n = safeName(nm.getText().toString());
+            String p = pw.getText().toString().trim();
+            if (n.length() == 0) {
+                toast("账号要填拼音");
+                return;
+            }
+            if (p.length() < 6) {
+                toast("密码至少 6 位");
+                return;
+            }
+            if (offline()) {
+                toast("现在没网，连上网络再登录");
+                return;
+            }
+            d.dismiss();
+            doSwitchAccount(n, p);
+        });
+        no.setOnClickListener(v -> d.dismiss());
+
+        d.setContentView(box);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.9f),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        d.show();
+    }
+
+    /** ⚙ 设置：现在只放「注销」 */
+    private void showSettingsSheet() {
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout sheet = new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setBackground(round(Color.WHITE, 16));
+        sheet.setPadding(dp(16), dp(8), dp(16), dp(16));
+
+        LinearLayout handle = new LinearLayout(this);
+        handle.setGravity(Gravity.CENTER);
+        View bar = new View(this);
+        bar.setBackground(round(Color.parseColor("#e4e7ec"), 3));
+        handle.addView(bar, new LinearLayout.LayoutParams(dp(40), dp(5)));
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(14));
+        hlp.bottomMargin = dp(6);
+        sheet.addView(handle, hlp);
+
+        TextView title = new TextView(this);
+        title.setText("设置");
+        title.setTextSize(16);
+        title.setTextColor(TEXT);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        title.setPadding(dp(4), dp(6), dp(4), dp(8));
+        sheet.addView(title);
+
+        TextView out = new TextView(this);
+        out.setText("🚪 注销账号（直接删掉这个账号）");
+        out.setTextSize(15);
+        out.setTextColor(Color.parseColor("#d92d20"));
+        out.setPadding(dp(10), dp(14), dp(10), dp(14));
+        out.setBackground(round(Color.parseColor("#fef3f2"), 10));
+        sheet.addView(out);
+        out.setOnClickListener(v -> {
+            d.dismiss();
+            confirmLogout();
+        });
+
+        TextView ver = new TextView(this);
+        ver.setText("维护记录 v" + BuildConfig.VERSION_NAME);
+        ver.setTextSize(11);
+        ver.setTextColor(LIGHT);
+        ver.setGravity(Gravity.CENTER);
+        ver.setPadding(0, dp(12), 0, dp(2));
+        sheet.addView(ver);
+
+        d.setContentView(sheet);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setGravity(Gravity.BOTTOM);
+            w.setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.96f),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        d.show();
+    }
+
+    /** 注销：直接把这个账号连云端文件一起删掉，回到起名界面 */
+    private void confirmLogout() {
+        final String nm = myName();
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(round(Color.WHITE, 14));
+        box.setPadding(dp(16), dp(16), dp(16), dp(16));
+
+        TextView t = new TextView(this);
+        t.setText("注销 " + (nm.length() > 0 ? nm : "当前账号"));
+        t.setTextSize(16);
+        t.setTextColor(TEXT);
+        t.setTypeface(null, android.graphics.Typeface.BOLD);
+        box.addView(t);
+
+        TextView msg = new TextView(this);
+        msg.setText("会把你这个账号和云端的记录一起删掉，别人也看不到你的记录了。\n删了就回不来了，确定要删？");
+        msg.setTextSize(12);
+        msg.setTextColor(Color.parseColor("#475467"));
+        msg.setLineSpacing(dp(4), 1f);
+        msg.setPadding(0, dp(8), 0, dp(2));
+        box.addView(msg);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        Button ok = flatBtn("删除账号", Color.parseColor("#d92d20"));
+        Button no = flatBtn("再想想", Color.parseColor("#8892a0"));
+        LinearLayout.LayoutParams l1 = new LinearLayout.LayoutParams(0, dp(44), 1);
+        l1.rightMargin = dp(8);
+        row.addView(ok, l1);
+        row.addView(no, new LinearLayout.LayoutParams(0, dp(44), 1));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(12);
+        box.addView(row, blp);
+
+        ok.setOnClickListener(v -> {
+            ok.setEnabled(false);
+            ok.setText("正在删除…");
+            new Thread(() -> {
+                try {
+                    final String file = myFile();
+                    if (file.length() > 0) giteeDel(syncRepo(), file, syncToken());
+                    runOnUiThread(() -> {
+                        d.dismiss();
+                        setCfg("acct_pwd_" + nm, "");     // 注销就把这个账号从列表里去掉
+                        clearLocalAccount();
+                        setContentView(buildUi());
+                        render();
+                        showNameDialog();
+                    });
+                } catch (Exception e) {
+                    runOnUiThread(() -> {
+                        ok.setEnabled(true);
+                        ok.setText("删除");
+                        toast("没删成功，检查下网络再试");
+                    });
+                }
+            }).start();
+        });
+        no.setOnClickListener(v -> d.dismiss());
+
+        d.setContentView(box);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.9f),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        d.show();
+    }
+
+    /** 切换账号：把现在这份先传上去，再按填的账号+密码登过去（记录自动拉回来） */
+    /** 点账号列表里的一行：同事之间直接切，不用输密码；只有密码被改过才让你输一次 */
+    private void switchToAccount(final String who) {
+        if (who == null || who.length() == 0) return;
+        if (who.equals(myName())) return;
+        // 只切「本机加过」的账号；没加过的（列表里也不显示）必须输一次密码
+        String saved = cfg("acct_pwd_" + who);
+        if (saved.length() == 0) {
+            askPwdThenSwitch(who);
+            return;
+        }
+        doSwitchHashed(who, saved);
+    }
+
+    /** 输入密码切换（第一次） */
+    private void doSwitchAccount(final String nmRaw, final String pwd) {
+        final String nm = safeName(nmRaw);
+        if (pwd.length() < 6) {
+            toast("密码至少 6 位");
+            return;
+        }
+        doSwitchHashed(nm, hash(pwd), true, pwd);
+    }
+
+    /** 真切换：账号必须云端存在，密码哈希对得上 */
+    private void doSwitchHashed(final String nmRaw, final String pwdHash) {
+        doSwitchHashed(nmRaw, pwdHash, false);
+    }
+
+    /** typed=true 表示密码是刚手输的：不对就直接说不对，别再绕圈让你输 */
+    private void doSwitchHashed(final String nmRaw, final String pwdHash, final boolean typed) {
+        doSwitchHashed(nmRaw, pwdHash, typed, "");
+    }
+
+    /** plain：手输的明文密码（没手输就传空） */
+    private void doSwitchHashed(final String nmRaw, final String pwdHash, final boolean typed,
+                                final String plain) {
+        final String nm = safeName(nmRaw);
+        if (nm.length() == 0) {
+            toast("账号要填名字");
+            return;
+        }
+        if (nm.equals(myName())) {
+            toast("这就是现在的账号");
+            return;
+        }
+        final String repo = syncRepo(), token = syncToken();
+        new Thread(() -> {
+            try {
+                if (myName().length() > 0) {
+                    try {
+                        giteePut(repo, myFile(), token, myBackup());
+                    } catch (Exception ignored) {
+                    }
+                }
+                String target = null;
+                try {
+                    target = giteeGet(repo, nm + ".json", token);
+                } catch (Exception ignored) {
+                }
+                if (target == null || target.trim().length() == 0) {
+                    runOnUiThread(() -> toast("没有「" + nm + "」这个账号，名字打错了？"));
+                    return;
+                }
+                JSONObject o = new JSONObject(target);
+                String p = o.optString("pwd", "");
+                boolean pwdOk = cloudPwdOk(o, typed ? plain : "", pwdHash);
+                if (!pwdOk) {
+                    runOnUiThread(() -> {
+                        if (typed) {
+                            toast("「" + nm + "」的密码不对，再输一次");   // 手输的错就是错，不动已记的
+                            return;
+                        }
+                        setCfg("acct_pwd_" + nm, "");   // 记住的密码变了：忘掉，让他重输一次
+                        toast("「" + nm + "」的密码改过了，输一次新的");
+                        askPwdThenSwitch(nm);
+                    });
+                    return;
+                }
+                final String remember = pwdHash.length() > 0 ? pwdHash : p;
+                String pv = o.optString("pwd", "");
+                String ptInCloud = pv.length() > 0 && !pv.matches("[0-9a-f]{64}") ? pv : "";
+                final String plainOut = plain.length() > 0 ? plain : ptInCloud;
+                final String shareKey = o.optString("share_key", "");
+                clearLocalAccount();
+                setCfg("sync_name", nm);
+                setCfg("sync_pwd", remember);
+                setCfg("sync_pwd_text", plainOut);
+                if (remember.length() > 0) setCfg("acct_pwd_" + nm, remember);
+                if (shareKey.length() > 0) setCfg("share_key", shareKey);
+                mergeSelf(repo, token, nm + ".json");
+                runOnUiThread(() -> {
+                    setContentView(buildUi());
+                    render();
+                    schedulePush();     // 顺手把明文密码一起写进云端，别人照着就能输
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> toast("切换没成功，检查网络再试"));
+            }
+        }).start();
+    }
+
+    /** 清空这台手机上的账号和记录（云端已经保存好了），回到「起名字」 */
+    private void clearLocalAccount() {
+        synchronized (this) {
+            records.clear();
+            trash.clear();
+            Store.save(this, false, records);
+            Store.save(this, true, trash);
+        }
+        getSharedPreferences("weixiu_store", MODE_PRIVATE).edit()
+                .remove("sync_name").remove("sync_pwd").remove("sync_pwd_text")
+                .remove("share_key").remove("share_pwd")
+                .remove("peer_checked").remove("peer_unlocked").remove("peer_filter")
+                .apply();
+        peerChecked.clear();
+        peerUnlocked.clear();
+        peerRecs.clear();
+        peerTrashes.clear();
+        peerShare.clear();
+        peerShareKey.clear();
+        peerCache.clear();
+        peerOwners = new ArrayList<>();
+        peerFilter = "";
+        peerOpen = false;
+        selfLoaded = false;
+        peerAutoPulled = false;
+    }
+
+    /** 「我的」面板里的一行按钮 */
+    private TextView meRow(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(14);
+        tv.setTextColor(TEXT);
+        tv.setPadding(dp(6), dp(14), dp(6), dp(14));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(6);
+        tv.setLayoutParams(lp);
+        tv.setBackground(round(Color.parseColor("#f6f8fb"), 10));
+        return tv;
+    }
+
+    /** 改名字 / 改口令：云端重名且口令对不上就不让改 */
     private void showSyncConfig() {
         final Dialog d = new Dialog(this);
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -1416,18 +3129,19 @@ public class MainActivity extends Activity {
         box.setBackground(round(Color.WHITE, 14));
         box.setPadding(dp(14), dp(14), dp(14), dp(14));
 
-        TextView tip = new TextView(this);
-        tip.setText("仓库填「用户名/仓库名」，文件填 weixiu.json。\n同一个仓库的话，两边填一样就行。");
-        tip.setTextSize(11);
-        tip.setTextColor(LIGHT);
-        box.addView(tip);
+        TextView title = new TextView(this);
+        title.setText("改名字");
+        title.setTextSize(16);
+        title.setTextColor(TEXT);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        box.addView(title);
 
-        final EditText upRepo = cfgLine(box, "上传·仓库（同事手机填）", cfg("up_repo"), "如 roumo6/weixiu-sync");
-        final EditText upPath = cfgLine(box, "上传·文件", cfg("up_path").length() > 0 ? cfg("up_path") : "weixiu.json", "weixiu.json");
-        final EditText upToken = cfgLine(box, "上传·Token（同事手机填）", cfg("up_token"), "Gitee 私人令牌");
-        final EditText dlRepo = cfgLine(box, "下载·仓库（自己手机填）", cfg("dl_repo"), "同上");
-        final EditText dlPath = cfgLine(box, "下载·文件", cfg("dl_path").length() > 0 ? cfg("dl_path") : "weixiu.json", "weixiu.json");
-        final EditText dlToken = cfgLine(box, "下载·Token（自己手机填）", cfg("dl_token"), "Gitee 私人令牌");
+        final EditText etName = cfgLine(box, "新名字（拼音，只能用字母）",
+                myName(), "如 kunpeng / yupeng / laowang");
+        final EditText etPwd = cfgLine(box, "老密码", "", "现在这个账号的密码，改完名字还是它");
+        etPwd.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        etName.setSelectAllOnFocus(true);
+        etName.requestFocus();
 
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
@@ -1443,16 +3157,100 @@ public class MainActivity extends Activity {
         box.addView(btns, blp);
 
         ok.setOnClickListener(v -> {
-            setCfg("up_repo", upRepo.getText().toString().trim());
-            setCfg("up_path", upPath.getText().toString().trim());
-            setCfg("up_token", upToken.getText().toString().trim());
-            setCfg("dl_repo", dlRepo.getText().toString().trim());
-            setCfg("dl_path", dlPath.getText().toString().trim());
-            setCfg("dl_token", dlToken.getText().toString().trim());
-            d.dismiss();
-            toast("已保存，正在测试连接…");
-            if (hasDownloadCfg()) autoPullPeers();
-            if (hasUploadCfg()) schedulePush();
+            final String nm = safeName(etName.getText().toString());
+            final String pwd = etPwd.getText().toString().trim();
+            final String oldNm = myName();
+            if (nm.length() == 0) {
+                toast("名字要填拼音，比如 kunpeng");
+                return;
+            }
+            if (pwd.length() < 6) {
+                toast("密码至少 6 位");
+                return;
+            }
+            if (offline()) {
+                toast("现在没网，连上网络才能改名字");
+                return;
+            }
+            ok.setEnabled(false);
+            ok.setText("核对中…");
+            new Thread(() -> {
+                String myPlain = cfg("sync_pwd_text");
+                boolean samePwd = myPlain.length() > 0 ? myPlain.equals(pwd) : hash(pwd).equals(myPwdHash());
+                final String taken = nm.equals(oldNm) && samePwd ? null : nameTaken(nm, pwd);
+                runOnUiThread(() -> {
+                    ok.setEnabled(true);
+                    ok.setText("保存");
+                    if ("offline".equals(taken)) {
+                        toast("连不上云端，网络不好先别改名");
+                        return;
+                    }
+                    if ("taken".equals(taken)) {
+                        toast("「" + nm + "」已经有人用了：口令对不上，换个名字");
+                        return;
+                    }
+                    d.dismiss();
+                    setCfg("sync_name", nm);
+                    setCfg("sync_pwd", hash(pwd));
+                    setCfg("sync_pwd_text", pwd);
+                    // 改名字就是改账号名：记住的密码跟着挪到新名字上
+                    setCfg("acct_pwd_" + nm, hash(pwd));
+                    if (oldNm.length() > 0 && !oldNm.equals(nm)) setCfg("acct_pwd_" + oldNm, "");
+                    setCfg("up_path", "");
+                    setCfg("dl_path", "");
+                    setCfg("up_repo", "");
+                    setCfg("dl_repo", "");
+                    setCfg("up_token", "");
+                    setCfg("dl_token", "");
+                    updateAvatar();
+                    if (peerOpen) setContentView(peerListPage());
+                    if (oldNm.length() > 0 && !oldNm.equals(nm)) {
+                        toast("名字改成 " + nm + "，正在传新的、清掉旧的 " + oldNm + ".json");
+                        new Thread(() -> {
+                            try {
+                                String text = myBackup();
+                                try {
+                                    String oldText = giteeGet(syncRepo(), oldNm + ".json", syncToken());
+                                    if (oldText != null && oldText.length() > 0) {
+                                        JSONObject bb = new JSONObject(text);
+                                        JSONArray recs = bb.optJSONArray("records");
+                                        if (recs == null) recs = new JSONArray();
+                                        Map<String, Boolean> seen = new HashMap<>();
+                                        for (int k = 0; k < recs.length(); k++) {
+                                            JSONObject o = recs.optJSONObject(k);
+                                            if (o == null) continue;
+                                            Record mine = Record.fromJson(o);
+                                            seen.put(join(mine.allNumbers()) + "|" + mine.time, true);
+                                        }
+                                        for (Record r : parsePeer(oldText)) {
+                                            String key = join(r.allNumbers()) + "|" + r.time;
+                                            if (seen.containsKey(key)) continue;
+                                            seen.put(key, true);
+                                            r.owner = "";
+                                            recs.put(r.toJson());
+                                        }
+                                        bb.put("records", recs);
+                                        text = bb.toString(2);
+                                    }
+                                } catch (Exception ignored) {
+                                }
+                                giteePut(syncRepo(), nm + ".json", syncToken(), text);
+                                giteeDel(syncRepo(), oldNm + ".json", syncToken());
+                                runOnUiThread(() -> {
+                                    toast("☁ 已完成：现在上传 " + nm + ".json，旧的已删除");
+                                    if (peerOpen) setContentView(peerListPage());
+                                });
+                            } catch (Exception e) {
+                                runOnUiThread(() -> toast("☁ 改名同步没成功，检查网络后重进 App"));
+                            }
+                        }).start();
+                        return;
+                    }
+                    toast("已保存：我的文件是 " + myFile());
+                    autoPullPeers();
+                    schedulePush();
+                });
+            }).start();
         });
         no.setOnClickListener(v -> d.dismiss());
 
@@ -1469,7 +3267,7 @@ public class MainActivity extends Activity {
         d.show();
     }
 
-    /** 设置弹窗里的一行：小标题 + 输入框 */
+    /** 弹窗里的一行：小标题 + 输入框 */
     private EditText cfgLine(LinearLayout parent, String label, String value, String hint) {
         TextView l = new TextView(this);
         l.setText(label);
@@ -1491,153 +3289,446 @@ public class MainActivity extends Activity {
         return e;
     }
 
-
+    /** 打开同事页：直接把整窗换成同事页，和主界面用同一套渲染方式，最稳 */
+    /** 同事列表页：每个同事一行，点开要先输入他的分享口令 */
     private void showPeerSheet() {
-        final Dialog dialog = new Dialog(this);
-        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        LinearLayout panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setBackground(roundTop(Color.WHITE, 20));
-        panel.setPadding(dp(12), dp(12), dp(12), dp(16));
+        peerOpen = true;
+        setContentView(peerListPage());
+    }
+
+    /** 同事页：上面是「全部 + 每个人」的标签，下面是记录（2图那种一行） */
+    /** 同事页：只显示侧边栏里打了√的人，右下角一个回收站图标（和主页一样） */
+    private View peerListPage() {
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.WHITE);
+        final ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
+        final LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(12), dp(12), dp(12), dp(76));
+        sv.addView(col, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(sv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
         TextView t = new TextView(this);
-        t.setText("👥 同事记录");
+        t.setText(peerViewTrash ? "🗑 同事回收站" : "👥 同事");
         t.setTextSize(16);
         t.setTextColor(TEXT);
         t.setTypeface(null, android.graphics.Typeface.BOLD);
-        head.addView(t);
-
-        final EditText url = new EditText(this);
-        url.setHint("同步地址，如 http://192.168.1.10/weixiu.json");
-        url.setText(peerUrl());
-        url.setTextSize(12);
-        url.setSingleLine(true);
-        url.setBackground(round(Color.parseColor("#f9fafb"), 8));
-        url.setPadding(dp(8), dp(6), dp(8), dp(6));
-        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        ulp.leftMargin = dp(8);
-        head.addView(url, ulp);
-
-        Button pull = miniBtnText("🔄拉取");
-        head.addView(pull, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
-
+        head.addView(t, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        // 精简：这里只留「导入文件」和「关闭」，拉取改成打开侧栏时自动刷
         Button openFile = miniBtn("📥");
-        LinearLayout.LayoutParams ofp = new LinearLayout.LayoutParams(dp(30), dp(30));
+        LinearLayout.LayoutParams ofp = new LinearLayout.LayoutParams(dp(32), dp(32));
         ofp.leftMargin = dp(6);
         head.addView(openFile, ofp);
-
         Button close = miniBtn("✕");
-        close.setOnClickListener(v -> dialog.dismiss());
-        LinearLayout.LayoutParams cbp = new LinearLayout.LayoutParams(dp(30), dp(30));
+        close.setOnClickListener(v -> closePeer());
+        LinearLayout.LayoutParams cbp = new LinearLayout.LayoutParams(dp(32), dp(32));
         cbp.leftMargin = dp(6);
         head.addView(close, cbp);
-        panel.addView(head);
+        col.addView(head);
 
         final LinearLayout holder = new LinearLayout(this);
         holder.setOrientation(LinearLayout.VERTICAL);
-        ScrollView sv = new ScrollView(this);
-        sv.addView(holder);
-        panel.addView(sv, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(340)));
+        holder.setPadding(0, dp(10), 0, 0);
+        col.addView(holder, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        fillPeerBody(holder);
 
-        TextView note = new TextView(this);
-        note.setText("只读查看：不会改动你自己手机上的记录\n打开这个面板会自动拉取一次，也可点「🔄拉取」手动刷新");
-        note.setTextSize(11);
-        note.setTextColor(LIGHT);
-        note.setPadding(0, dp(10), 0, 0);
-        panel.addView(note);
-
-        TextView cloud = new TextView(this);
-        cloud.setText("☁ Gitee 云同步设置（同事自动上传 / 我自动下载）");
-        cloud.setTextSize(12);
-        cloud.setTextColor(BLUE);
-        cloud.setPadding(0, dp(8), 0, 0);
-        cloud.setOnClickListener(v -> showSyncConfig());
-        panel.addView(cloud);
-
-        TextView checkUpd = new TextView(this);
-        checkUpd.setText("🔄 检查新版本（当前 v" + BuildConfig.VERSION_NAME + "）");
-        checkUpd.setTextSize(12);
-        checkUpd.setTextColor(BLUE);
-        checkUpd.setPadding(0, dp(8), 0, 0);
-        checkUpd.setOnClickListener(v -> checkUpdate(true));
-        panel.addView(checkUpd);
-
-        if (peerCache.isEmpty()) showPeerEmpty(holder);
-        else fillPeer(holder, peerCache);
-
-        pull.setOnClickListener(v -> pullPeer(holder, url.getText().toString(), true));
+        // 右下角回收站：和主页那个一样
+        Button fabTrash = floatBtn("🗑");
+        if (peerViewTrash) fabTrash.setBackground(round(BLUE, 14));
+        fabTrash.setOnClickListener(v -> {
+            peerViewTrash = !peerViewTrash;
+            setContentView(peerListPage());
+        });
+        FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(dp(50), dp(50));
+        flp.gravity = Gravity.BOTTOM | Gravity.END;
+        flp.rightMargin = dp(14);
+        flp.bottomMargin = dp(16);
+        root.addView(fabTrash, flp);
 
         openFile.setOnClickListener(v -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             i.addCategory(Intent.CATEGORY_OPENABLE);
             i.setType("*/*");
             startActivityForResult(i, REQ_PEER_FILE);
-            peerHolder = holder;
         });
 
-        dialog.setContentView(panel);
-        Window w = dialog.getWindow();
-        if (w != null) {
-            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            w.setLayout(WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.WRAP_CONTENT);
-            w.setGravity(Gravity.BOTTOM);
-            w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            w.setDimAmount(0.45f);
-        }
-        dialog.show();
-        // 打开「同事」面板时自动拉取一次（没配置地址/仓库时静默跳过）
-        pullPeer(holder, url.getText().toString(), false);
+        sv.postDelayed(() -> {
+            if (myName().length() == 0) {
+                showNameDialog();
+            } else if (!peerAutoPulled) {
+                peerAutoPulled = true;
+                pullAllAsync(() -> {
+                    if (peerOpen) setContentView(peerListPage());
+                });
+            }
+        }, 300);
+        return root;
     }
 
-    /**
-     * 拉取同事记录。
-     * @param manual true=点按钮手动拉取（无配置时提示、失败时提示）；false=打开面板自动拉取
-     */
-    private void pullPeer(final LinearLayout holder, final String rawLink, final boolean manual) {
-        final String link = rawLink == null ? "" : rawLink.trim();
-        if (link.length() == 0 && !hasDownloadCfg()) {
-            if (manual) toast("填同步地址，或去「☁ Gitee 云同步设置」配置");
+    /** 问分享口令，输对了就解锁 + 持久记住，然后回调 */
+    private void askShare(final String who, final Runnable ok) {
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(round(Color.WHITE, 14));
+        box.setPadding(dp(16), dp(16), dp(16), dp(16));
+
+        final String key = peerKey(who);
+        TextView t = new TextView(this);
+        t.setText("看 " + who + " 的记录要先输入他的分享密钥" + (key.length() > 0 ? "（6 位数字）" : ""));
+        t.setTextSize(15);
+        t.setTextColor(TEXT);
+        t.setTypeface(null, android.graphics.Typeface.BOLD);
+        box.addView(t);
+
+        final EditText et = cfgLine(box, "分享密钥", "", "问一下 " + who + " 是多少");
+        et.setInputType(InputType.TYPE_CLASS_NUMBER);
+        if (key.length() > 0) et.setFilters(new InputFilter[]{
+                new InputFilter.LengthFilter(key.length())});
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        Button okBtn = flatBtn("查看", BLUE);
+        Button no = flatBtn("取消", Color.parseColor("#8892a0"));
+        LinearLayout.LayoutParams l1 = new LinearLayout.LayoutParams(0, dp(44), 1);
+        l1.rightMargin = dp(8);
+        btns.addView(okBtn, l1);
+        btns.addView(no, new LinearLayout.LayoutParams(0, dp(44), 1));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(12);
+        box.addView(btns, blp);
+
+        okBtn.setOnClickListener(v -> {
+            String pwd = et.getText().toString().trim();
+            if (pwd.length() == 0) {
+                toast("要输口令");
+                return;
+            }
+            boolean okKey = key.length() > 0 ? pwd.equals(key) : hash(pwd).equals(peerShare(who));
+            if (okKey) {
+                peerUnlocked.add(who);
+                StringBuilder ub = new StringBuilder();
+                for (String x : peerUnlocked) {
+                    if (ub.length() > 0) ub.append(",");
+                    ub.append(x);
+                }
+                unlockedRaw = ub.toString();
+                setCfg("peer_unlocked", unlockedRaw);
+                if (key.length() > 0) setCfg("peer_key_" + who, key);
+                d.dismiss();
+                if (ok != null) ok.run();
+            } else {
+                toast("密钥不对，再问问 " + who);
+            }
+        });
+        no.setOnClickListener(v -> d.dismiss());
+
+        d.setContentView(box);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.9f),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        d.show();
+    }
+
+    /** 在「我的」面板里点同事：解锁就直接进，有口令先输 */
+    private void openPeer(final String who) {
+        if (peerUnlocked.contains(who) || !hasShare(who)) {
+            peerFilter = who;
+            peerViewTrash = false;
+            peerOpen = true;
+            setContentView(peerListPage());
             return;
         }
-        if (link.length() > 0) savePeerUrl(link);
-        if (manual) toast("正在拉取…");
-        new Thread(() -> {
-            try {
-                String text = link.length() > 0
-                        ? fetchUrlText(link)
-                        : giteeGet(cfg("dl_repo"), cfg("dl_path"), cfg("dl_token"));
-                if (text == null || text.length() == 0) throw new Exception("empty");
-                final List<Record> list = parsePeer(text);
-                peerCache = list;
-                getSharedPreferences("weixiu_store", MODE_PRIVATE)
-                        .edit().putString("peer_sig", peerSig(list)).apply();
-                runOnUiThread(() -> {
-                    fillPeer(holder, list);
-                    toast("拉到 " + list.size() + " 条");
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> toast(manual
-                        ? "拉取失败：地址或仓库/token 有问题"
-                        : "自动拉取失败，检查网络或同步设置"));
+        peerOpen = true;
+        setContentView(peerListPage());
+        askShare(who, () -> {
+            peerFilter = who;
+            peerViewTrash = false;
+            setContentView(peerListPage());
+        });
+    }
+
+    private String peerShare(String who) {
+        String h = peerShare.get(who);
+        return h == null ? "" : h;
+    }
+
+    private String peerKey(String who) {
+        String h = peerShareKey.get(who);
+        return h == null ? "" : h;
+    }
+
+    /** 这个人有没有设分享密钥（新的是 6 位数字，老的是哈希） */
+    private boolean hasShare(String who) {
+        return peerKey(who).length() > 0 || peerShare(who).length() > 0;
+    }
+
+    /** 侧栏上那句「分享密钥：123456（点一下复制）」 */
+    private String shareKeyLine() {
+        String k = cfg("share_key");
+        if (k.length() > 0) return "🔒 分享密钥：" + k + "（点一下复制）";
+        if (cfg("share_pwd").length() > 0) return "🔒 分享密钥：已设（点「刷新」换成 6 位数字）";
+        return "🔒 分享密钥：未设（点「刷新」生成 6 位数字）";
+    }
+
+    /** 点分享密钥：直接复制这 6 位数字 */
+    private void copyShareKey() {
+        String k = cfg("share_key");
+        if (k.length() == 0) {
+            toast("还没设密钥，点右边「刷新」生成一个");
+            return;
+        }
+        android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                getSystemService(CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("分享密钥", k));
+            toast("已复制：" + k);
+        }
+    }
+
+    /** 侧栏上那句「分享密钥：123456 / 未设」 */
+    private String shareKeyText() {
+        String k = cfg("share_key");
+        if (k.length() > 0) return k + "（点一下换新的）";
+        if (cfg("share_pwd").length() > 0) return "已设（旧口令，点一下换成 6 位数字）";
+        return "未设（点一下生成 6 位数字）";
+    }
+
+    /** 把打了√的同事的记录铺出来；回收站模式铺他们删掉的 */
+    private void fillPeerBody(LinearLayout holder) {
+        holder.removeAllViews();
+        List<String> people = new ArrayList<>(peerChecked);
+        List<Record> recs = new ArrayList<>();
+        List<Record> trs = new ArrayList<>();
+        for (String who : people) {
+            if (peerRecs.get(who) != null) recs.addAll(peerRecs.get(who));
+            if (peerTrashes.get(who) != null) trs.addAll(peerTrashes.get(who));
+        }
+        if (people.isEmpty()) {
+            emptyHint(holder, "还没勾同事\n点头像，在「全部」里给名字打√，他们才显示在这里");
+            return;
+        }
+        if (peerViewTrash) {
+            if (trs.isEmpty()) {
+                emptyHint(holder, "回收站是空的");
+            } else {
+                fillPeerTrash(holder, trs);
             }
+            return;
+        }
+        if (recs.isEmpty()) {
+            emptyHint(holder, "勾的这几位还没有记录");
+            return;
+        }
+        fillPeer(holder, dedupe(recs));
+    }
+
+    private void emptyHint(LinearLayout holder, String text) {
+        TextView e = new TextView(this);
+        e.setText(text);
+        e.setTextSize(13);
+        e.setTextColor(LIGHT);
+        e.setGravity(Gravity.CENTER);
+        e.setPadding(0, dp(50), 0, dp(50));
+        holder.addView(e);
+    }
+
+    /** 同事的回收站（被删掉的历史记录） */
+    private void fillPeerTrash(LinearLayout holder, List<Record> list) {
+        holder.removeAllViews();
+        if (list == null || list.isEmpty()) {
+            emptyHint(holder, "他的回收站是空的");
+            return;
+        }
+        for (Record r : list) {
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.VERTICAL);
+            item.setPadding(dp(6), dp(10), dp(6), dp(10));
+            item.setBackground(round(Color.parseColor("#f7f9fc"), 10));
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            ilp.bottomMargin = dp(8);
+            item.setLayoutParams(ilp);
+
+            LinearLayout l1 = new LinearLayout(this);
+            l1.setGravity(Gravity.CENTER_VERTICAL);
+            TextView p = new TextView(this);
+            p.setText(join(r.allNumbers()));
+            p.setTextSize(13);
+            p.setTextColor(Color.parseColor("#98a2b3"));
+            l1.addView(p, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            TextView d = new TextView(this);
+            d.setText(r.delTime > 0 ? "删除于 " + fmt(r.delTime) : "");
+            d.setTextSize(10);
+            d.setTextColor(LIGHT);
+            l1.addView(d);
+            item.addView(l1);
+
+            LinearLayout l2 = new LinearLayout(this);
+            l2.setGravity(Gravity.CENTER_VERTICAL);
+            if (r.village != null && r.village.length() > 0) {
+                TextView tag = new TextView(this);
+                tag.setText(r.village);
+                tag.setTextSize(10);
+                tag.setTextColor(Color.parseColor("#475467"));
+                tag.setBackground(round(Color.parseColor("#eef2f7"), 4));
+                tag.setPadding(dp(5), dp(1), dp(5), dp(1));
+                l2.addView(tag);
+            }
+            TextView a = new TextView(this);
+            a.setText("账号:" + (r.account == null || r.account.length() == 0 ? "—" : r.account)
+                    + "　上门" + r.visits + "次");
+            a.setTextSize(11);
+            a.setTextColor(SUB);
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            alp.leftMargin = dp(5);
+            l2.addView(a, alp);
+            item.addView(l2);
+            holder.addView(item);
+        }
+    }
+
+    private boolean peerOpen = false;
+
+    /** 关闭同事页，回到主界面（主界面重新按当前数据渲染一次） */
+    private void closePeer() {
+        if (!peerOpen) return;
+        peerOpen = false;
+        peerHolder = null;
+        setContentView(buildUi());
+        render();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (peerOpen) {
+            closePeer();
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    /** 拉全部同事（后台线程），干完在主线程回调 */
+    private void pullAllAsync(final Runnable after) {
+        if (!hasSyncCfg()) {
+            if (myName().length() == 0) showNameDialog();
+            return;
+        }
+        new Thread(() -> {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                try {
+                    final List<Record> list = pullEveryone(syncRepo(), syncToken(), myFile());
+                    peerCache = list;
+                    runOnUiThread(() -> {
+                        if (after != null) after.run();
+                    });
+                    return;
+                } catch (Exception e) {
+                    if (attempt == 0) {
+                        try { Thread.sleep(1500); } catch (InterruptedException ignored) { }
+                    }
+                    // 两次都没拉到就不吭声：手上还有上次的名单，先照常用
+                }
+            }
+            runOnUiThread(() -> {
+                if (after != null) after.run();
+            });
         }).start();
+    }
+
+    /** 按当前筛选的人过滤 */
+    private List<Record> filtered(List<Record> list) {
+        if (peerFilter == null || peerFilter.length() == 0) return list;
+        List<Record> out = new ArrayList<>();
+        for (Record r : list) {
+            if (peerFilter.equals(r.owner)) out.add(r);
+        }
+        return out;
+    }
+
+    private LinearLayout peerFilterBar;
+
+    /** 同事面板顶部那排人名标签：全部 / kunpeng 12 / yupeng 5 … */
+    private void buildFilterBar(LinearLayout bar) {
+        bar.removeAllViews();
+        if (peerOwners == null || peerOwners.isEmpty()) return;
+        // 上次看的那个人如果不在了，就退回「全部」
+        if (peerFilter.length() > 0 && !peerOwners.contains(peerFilter)) {
+            peerFilter = "";
+            setCfg("peer_filter", "");
+        }
+        Map<String, Integer> counts = new HashMap<>();
+        for (Record r : peerCache) {
+            Integer c = counts.get(r.owner);
+            counts.put(r.owner, c == null ? 1 : c + 1);
+        }
+        bar.addView(pill("全部 " + peerCache.size(), peerFilter.length() == 0, v -> {
+            peerFilter = "";
+            setCfg("peer_filter", "");
+            refreshPeerList();
+        }));
+        for (final String who : peerOwners) {
+            Integer c = counts.get(who);
+            bar.addView(pill(who + " " + (c == null ? 0 : c), peerFilter.equals(who), v -> {
+                peerFilter = who;
+                setCfg("peer_filter", who);       // 记住，下次打开还是这个人的
+                refreshPeerList();
+            }));
+        }
+    }
+
+    private void refreshPeerList() {
+        if (peerHolder == null) return;
+        buildFilterBar(peerFilterBar == null ? new LinearLayout(this) : peerFilterBar);
+        fillPeer(peerHolder, filtered(peerCache));
+    }
+
+    /** 一个小圆角标签 */
+    private TextView pill(String text, boolean active, View.OnClickListener onClick) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(11);
+        tv.setTextColor(active ? Color.WHITE : Color.parseColor("#475467"));
+        tv.setBackground(round(active ? BLUE : Color.parseColor("#eef2f7"), 12));
+        tv.setPadding(dp(10), dp(4), dp(10), dp(4));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.rightMargin = dp(6);
+        tv.setLayoutParams(lp);
+        tv.setOnClickListener(onClick);
+        return tv;
     }
 
     private static final int REQ_PEER_FILE = 202;
     private LinearLayout peerHolder;
+    /** 打开同事页时自动拉一次，只拉一次免得来回刷 */
+    private boolean peerAutoPulled = false;
 
     private void showPeerEmpty(LinearLayout holder) {
         TextView e = new TextView(this);
-        e.setText("暂无同事记录\n面板打开会自动拉取，也可点「🔄拉取」，或 📥 打开同事发来的备份文件");
+        String msg = myName().length() == 0
+                ? "还没起名字\n回到主界面点左上角头像 →「改名字」，填个拼音名就行。"
+                : "还没有别人的记录\n伙计们填好自己的名字、录过一条并联网保存后，这里就会出现他。\n点「🔄拉取」可以再拉一次。";
+        e.setText(msg);
         e.setTextSize(13);
         e.setTextColor(LIGHT);
         e.setGravity(Gravity.CENTER);
+        e.setLineSpacing(dp(4), 1f);
         e.setPadding(0, dp(40), 0, dp(40));
         holder.removeAllViews();
         holder.addView(e);
@@ -1659,6 +3750,23 @@ public class MainActivity extends Activity {
         return out;
     }
 
+    /** 解析备份里的回收站（同事被删掉的历史记录） */
+    private List<Record> parsePeerTrash(String text) {
+        List<Record> out = new ArrayList<>();
+        try {
+            Object root = new JSONTokener(text).nextValue();
+            JSONArray tr = null;
+            if (root instanceof JSONObject) tr = ((JSONObject) root).optJSONArray("trash");
+            if (tr == null) return out;
+            for (int i = 0; i < tr.length(); i++) {
+                JSONObject o = tr.optJSONObject(i);
+                if (o != null) out.add(Record.fromJson(o));
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
     private void fillPeer(LinearLayout holder, List<Record> list) {
         holder.removeAllViews();
         if (list == null || list.isEmpty()) {
@@ -1675,7 +3783,7 @@ public class MainActivity extends Activity {
             final String phone = join(r.allNumbers());
             TextView p = new TextView(this);
             p.setText(phone);
-            p.setTextSize(13);
+            p.setTextSize(17);
             p.setTextColor(BLUE);
             p.setTypeface(null, android.graphics.Typeface.BOLD);
             p.setOnClickListener(v -> dial(phone));
@@ -1692,22 +3800,37 @@ public class MainActivity extends Activity {
             LinearLayout l2 = new LinearLayout(this);
             l2.setGravity(Gravity.CENTER_VERTICAL);
             l2.setPadding(0, dp(4), 0, 0);
+            // 谁上传的：一眼看出这条是哪个伙计的
+            if (r.owner != null && r.owner.length() > 0) {
+                TextView who = new TextView(this);
+                who.setText(r.owner);
+                who.setTextSize(10);
+                who.setTextColor(Color.WHITE);
+                who.setBackground(round(Color.parseColor("#475467"), 4));
+                who.setPadding(dp(5), dp(1), dp(5), dp(1));
+                l2.addView(who);
+            }
             TextView tag = new TextView(this);
             tag.setText(r.village);
             tag.setTextSize(10);
             tag.setTextColor(Color.parseColor(c[1]));
             tag.setBackground(round(Color.parseColor(c[0]), 4));
             tag.setPadding(dp(5), dp(1), dp(5), dp(1));
-            l2.addView(tag);
+            LinearLayout.LayoutParams tgp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tgp.leftMargin = dp(5);
+            l2.addView(tag, tgp);
             TextView a = new TextView(this);
             a.setText("账号:" + (r.account.length() > 0 ? r.account : "—") + "　上门" + r.visits + "次");
             a.setTextSize(11);
             a.setTextColor(SUB);
-            l2.addView(a);
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            alp.leftMargin = dp(5);
+            l2.addView(a, alp);
             item.addView(l2);
             holder.addView(item);
         }
-        toast("已载入同事记录 " + list.size() + " 条");
     }
 
     // ==================== 复制 / 拨号 ====================
@@ -1931,6 +4054,13 @@ public class MainActivity extends Activity {
 
     private int dp(int v) {
         return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    /** 状态栏高度：全屏弹窗时给它留出位置，别把标题顶到刘海下面 */
+    private int statusBarH() {
+        int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
+        if (id > 0) return getResources().getDimensionPixelSize(id);
+        return dp(24);
     }
 
     private String fmt(long ts) {

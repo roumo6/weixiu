@@ -51,9 +51,15 @@ public class Store {
 
     /** 备份文件完整内容（含记录 + 回收站），与旧版网页版格式一致 */
     public static String buildBackup(Context c) throws Exception {
+        return buildBackup(c, "");
+    }
+
+    /** 带上传者名字的版本：云端每个文件都写明是谁的手机传的 */
+    public static String buildBackup(Context c, String owner) throws Exception {
         JSONObject root = new JSONObject();
         root.put("app", "维护记录");
         root.put("version", 2);
+        if (owner != null && owner.length() > 0) root.put("owner", owner);
         root.put("backupTime", System.currentTimeMillis());
         JSONArray recs = new JSONArray();
         for (Record r : load(c, false)) recs.put(r.toJson());

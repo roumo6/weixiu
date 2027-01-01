@@ -17,6 +17,8 @@ public class Record {
     public int visits = 1;                      // 累计上门次数
     public List<Long> history = new ArrayList<>();    // 每次上门的时间
     public long delTime;                        // 删除时间（只有回收站里的记录才有）
+    /** 这条记录来自谁（只有拉来的同事记录才有，不写进自己的备份） */
+    public String owner = "";
 
     public Record() {
     }
