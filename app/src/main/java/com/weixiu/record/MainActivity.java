@@ -148,12 +148,18 @@ public class MainActivity extends Activity {
     private TextView pullDot;
     private long lastAutoCheck = 0;
     private int autoRetry = 0;
+    /** 本机彻底删掉（回收站里又删一次）的记录 id：云端和别的手机都别再送回来 */
+    private final java.util.Set<Long> permDeleted = new java.util.HashSet<>();
+    /** 同一批彻底删除记录的号码指纹：别的手机上这条是另一个 id，只能靠号码认人 */
+    private final java.util.Set<String> permNums = new java.util.HashSet<>();
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         records = Store.load(this, false);
         trash = Store.load(this, true);
+        loadPermDeleted();
+        upgradePermNums();
         // 之前输对口令解锁过的同事，记住不用再输
         String ck = cfg("peer_checked");
         if (ck.length() > 0) {
@@ -179,11 +185,157 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // 回到前台就开始定时自动同步：另一台删了/加了，这边自己跟上，不用手动下拉
+        startAutoSync();
         // 打开 App / 切回前台都自动查一次；30 分钟内不重复，避免来回弹
         long now = System.currentTimeMillis();
         if (lastAutoCheck > 0 && now - lastAutoCheck < 30L * 60 * 1000) return;
         lastAutoCheck = now;
         new Handler(Looper.getMainLooper()).postDelayed(this::checkUpdate, 800);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        stopAutoSync();     // 退到后台就别再轮询，省电省流量
+    }
+
+    // ==================== 自动同步（前台每 15 秒对一次）====================
+    private static final long AUTO_SYNC_MS = 15000;
+    private final Handler autoHandler = new Handler(Looper.getMainLooper());
+    private final Runnable autoSyncTask = new Runnable() {
+        public void run() {
+            autoHandler.postDelayed(this, AUTO_SYNC_MS);
+            if (!hasSyncCfg() || myFile().length() == 0) return;
+            if (syncing || pulling) return;
+            new Thread(() -> {
+                if (syncing) return;
+                syncing = true;
+                try {
+                    if (mergeSelf(syncRepo(), syncToken(), myFile())) {
+                        runOnUiThread(() -> {
+                            render();
+                            if (peerOpen) setContentView(peerListPage());
+                        });
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    syncing = false;
+                }
+            }).start();
+        }
+    };
+
+    private void startAutoSync() {
+        autoHandler.removeCallbacks(autoSyncTask);
+        autoHandler.postDelayed(autoSyncTask, 2500);
+    }
+
+    private void stopAutoSync() {
+        autoHandler.removeCallbacks(autoSyncTask);
+    }
+
+    // ==================== 彻底删除的墓碑（回收站里再删一次）====================
+    private void loadPermDeleted() {
+        String v = cfg("perm_deleted");
+        if (v.length() > 0) {
+            for (String s : v.split(",")) {
+                try {
+                    permDeleted.add(Long.parseLong(s.trim()));
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        String n = cfg("perm_nums");
+        if (n.length() > 0) {
+            for (String s : n.split(";")) {
+                if (s.trim().length() > 0) permNums.add(s.trim());
+            }
+        }
+    }
+
+    private void savePermDeleted() {
+        StringBuilder sb = new StringBuilder();
+        synchronized (permDeleted) {
+            for (Long id : permDeleted) {
+                if (sb.length() > 0) sb.append(",");
+                sb.append(id);
+            }
+        }
+        setCfg("perm_deleted", sb.toString());
+        StringBuilder nb = new StringBuilder();
+        synchronized (permNums) {
+            for (String k : permNums) {
+                if (nb.length() > 0) nb.append(";");
+                nb.append(k);
+            }
+        }
+        setCfg("perm_nums", nb.toString());
+    }
+
+    private void markPermDeleted(Record r) {
+        synchronized (permDeleted) {
+            permDeleted.add(r.id);
+        }
+        synchronized (permNums) {
+            permNums.add(numKey(r));
+        }
+        savePermDeleted();
+    }
+
+    private boolean isPermDeleted(long id) {
+        synchronized (permDeleted) {
+            return permDeleted.contains(id);
+        }
+    }
+
+    /** id 或号码任一命中，都算这条被彻底删掉了（别的手机上号码一样、id 不一样） */
+    private boolean isPermDeleted(Record r) {
+        if (r == null) return false;
+        if (isPermDeleted(r.id)) return true;
+        synchronized (permNums) {
+            return permNums.contains(numKey(r));
+        }
+    }
+
+    private String numKeyOf(List<String> nums) {        List<String> c = new ArrayList<>(nums);
+        Collections.sort(c);
+        return join(c);
+    }
+
+    /** 又录入了这个号码：把墓碑撤掉，不然下次同步又把它删了 */
+    private void unPermDeleted(Record r) {
+        boolean had = false;
+        synchronized (permDeleted) {
+            if (permDeleted.remove(r.id)) had = true;
+        }
+        synchronized (permNums) {
+            if (permNums.remove(numKey(r))) had = true;
+        }
+        if (had) savePermDeleted();
+    }
+
+    private void unPermDeleted(List<String> nums) {
+        if (nums == null || nums.isEmpty()) return;
+        String k = numKeyOf(nums);
+        boolean had = false;
+        synchronized (permNums) {
+            if (permNums.remove(k)) had = true;
+        }
+        if (had) savePermDeleted();
+    }
+
+    /**
+     * 老版本只记了 id，这轮补上号码指纹：
+     * 这样别的手机上那条（id 不同）也会被认出来，不会再送回来。
+     */
+    private void upgradePermNums() {
+        boolean add = false;
+        synchronized (permNums) {
+            for (Record r : records) if (isPermDeleted(r.id) && permNums.add(numKey(r))) add = true;
+            for (Record r : trash) if (isPermDeleted(r.id) && permNums.add(numKey(r))) add = true;
+        }
+        if (add) savePermDeleted();
     }
 
     // ==================== 主界面 ====================
@@ -464,7 +616,14 @@ public class MainActivity extends Activity {
     }
 
     private View buildRow(final Record r) {
-        // 卡片用 FrameLayout：内容在左，✏️🗑 绝对定位在右下角（同原版）
+        return buildRow(r, true, false, false);
+    }
+
+    /**
+     * 记录卡片。主页那张带 ✏️🗑；同事那边只给看、拨号、复制。
+     * showOwner=标出是谁的记录；showDelTime=显示删除时间（同事回收站）。
+     */
+    private View buildRow(final Record r, boolean withActions, boolean showOwner, boolean showDelTime) {
         FrameLayout row = new FrameLayout(this);
         row.setBackground(round(Color.WHITE, 12));
         LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
@@ -480,31 +639,60 @@ public class MainActivity extends Activity {
 
         LinearLayout line1 = new LinearLayout(this);
         line1.setGravity(Gravity.CENTER_VERTICAL);
-        line1.setPadding(0, 0, dp(80), 0);
+
+        LinearLayout nums = new LinearLayout(this);
+        nums.setOrientation(LinearLayout.HORIZONTAL);
+        nums.setGravity(Gravity.CENTER_VERTICAL);
         for (final String p : r.allNumbers()) {
             TextView num = new TextView(this);
             num.setText(p);
             num.setTextSize(16);
-            num.setTextColor(BLUE);
+            num.setTextColor(showDelTime ? Color.parseColor("#98a2b3") : BLUE);
             num.setTypeface(null, android.graphics.Typeface.BOLD);
-            num.setPadding(0, 0, dp(8), 0);
+            num.setSingleLine(true);                 // 号码永远一行，不许竖着折
+            num.setPadding(0, 0, dp(9), 0);
             num.setOnClickListener(v -> dial(p));
-            line1.addView(num);
+            num.setOnLongClickListener(v -> {
+                copy(p);
+                toast("号码已复制");
+                return true;
+            });
+            nums.addView(num);
         }
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        hs.setFillViewport(true);   // 号码少时日期贴右，号码多时跟号码一起滚
+        hs.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        hs.addView(nums, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // 日期排在号码后面，跟着号码一起左右拖动
         TextView time = new TextView(this);
-        time.setText(fmt(r.time));
+        time.setText(showDelTime ? "删于 " + fmt(r.delTime) : fmt(r.time));
         time.setTextSize(10);
         time.setTextColor(LIGHT);
-        time.setSingleLine(true);                    // 关键：时间只占一行，绝不竖着折行
-        time.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        time.setPadding(dp(6), 0, 0, 0);
-        line1.addView(time, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        time.setSingleLine(true);
+        time.setPadding(dp(4), 0, dp(6), 0);
+        View gap = new View(this);
+        nums.addView(gap, new LinearLayout.LayoutParams(0, 0, 1f));
+        nums.addView(time);
+
+        line1.addView(hs, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         left.addView(line1);
 
         LinearLayout line2 = new LinearLayout(this);
         line2.setGravity(Gravity.CENTER_VERTICAL);
-        line2.setPadding(0, dp(2), dp(84), 0);
+        line2.setPadding(0, dp(2), withActions ? dp(66) : 0, 0);
+
+        if (showOwner && r.owner != null && r.owner.length() > 0) {
+            TextView who = new TextView(this);
+            who.setText(r.owner);
+            who.setTextSize(10);
+            who.setTextColor(Color.WHITE);
+            who.setBackground(round(Color.parseColor("#475467"), 4));
+            who.setPadding(dp(5), dp(1), dp(5), dp(1));
+            line2.addView(who);
+        }
 
         String[] c = villageColor(r.village);
         TextView tag = new TextView(this);
@@ -513,11 +701,16 @@ public class MainActivity extends Activity {
         tag.setTextColor(Color.parseColor(c[1]));
         tag.setBackground(round(Color.parseColor(c[0]), 4));
         tag.setPadding(dp(5), dp(1), dp(5), dp(1));
-        line2.addView(tag);
+        LinearLayout.LayoutParams tgp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (showOwner && r.owner != null && r.owner.length() > 0) tgp.leftMargin = dp(5);
+        line2.addView(tag, tgp);
 
         TextView acc = new TextView(this);
         acc.setText(" 账号:" + (r.account.length() > 0 ? r.account : "—"));
         acc.setTextSize(11);
+        acc.setSingleLine(true);
+        acc.setEllipsize(android.text.TextUtils.TruncateAt.END);
         acc.setTextColor(Color.parseColor("#475467"));
         acc.setOnClickListener(v -> {
             if (r.account.length() > 0) {
@@ -535,24 +728,26 @@ public class MainActivity extends Activity {
         line2.addView(visits);
         left.addView(line2);
 
-        // 右侧两个小方块，横排在卡片右下角
-        LinearLayout acts = new LinearLayout(this);
-        acts.setOrientation(LinearLayout.HORIZONTAL);
-        Button edit = iconBtn("✏️");
-        edit.setOnClickListener(v -> showEditDialog(r));
-        acts.addView(edit, new LinearLayout.LayoutParams(dp(32), dp(32)));
-        Button del = iconBtn("🗑");
-        del.setOnClickListener(v -> confirmDelete(r));
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(32), dp(32));
-        dlp.leftMargin = dp(5);
-        acts.addView(del, dlp);
+        if (withActions) {
+            // 右侧两个小方块，横排在卡片右下角
+            LinearLayout acts = new LinearLayout(this);
+            acts.setOrientation(LinearLayout.HORIZONTAL);
+            Button edit = iconBtn("✏️");
+            edit.setOnClickListener(v -> showEditDialog(r));
+            acts.addView(edit, new LinearLayout.LayoutParams(dp(26), dp(26)));
+            Button del = iconBtn("🗑");
+            del.setOnClickListener(v -> confirmDelete(r));
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(26), dp(26));
+            dlp.leftMargin = dp(4);
+            acts.addView(del, dlp);
 
-        FrameLayout.LayoutParams actsLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        actsLp.gravity = Gravity.BOTTOM | Gravity.END;
-        actsLp.rightMargin = dp(10);
-        actsLp.bottomMargin = dp(5);
-        row.addView(acts, actsLp);
+            FrameLayout.LayoutParams actsLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            actsLp.gravity = Gravity.BOTTOM | Gravity.END;
+            actsLp.rightMargin = dp(9);
+            actsLp.bottomMargin = dp(6);
+            row.addView(acts, actsLp);
+        }
         return row;
     }
 
@@ -579,6 +774,7 @@ public class MainActivity extends Activity {
         List<String> nums = new ArrayList<>();
         if (account.length() > 0) nums.add(account);
         if (phone.length() > 0 && !nums.contains(phone)) nums.add(phone);
+        unPermDeleted(nums);                     // 手动又录了这个号：撤掉墓碑，别再被同步删掉
 
         Record hit = null;
         for (Record r : records) if (sameNumber(r, nums)) { hit = r; break; }
@@ -845,40 +1041,18 @@ public class MainActivity extends Activity {
         ScrollView sv = new ScrollView(this);
         sv.addView(holder);
         panel.addView(sv, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(380)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(460)));
 
-        // 分页栏
+        // 不分页：一页直接看完
         LinearLayout pageBar = new LinearLayout(this);
         pageBar.setGravity(Gravity.CENTER_VERTICAL);
-        pageBar.setPadding(0, dp(10), 0, 0);
+        pageBar.setPadding(0, dp(8), 0, 0);
         final TextView pageInfo = new TextView(this);
         pageInfo.setTextSize(12);
         pageInfo.setTextColor(SUB);
         pageBar.addView(pageInfo, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        Button prev = miniBtnText("上一页");
-        Button next = miniBtnText("下一页");
-        pageBar.addView(prev, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
-        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
-        nlp.leftMargin = dp(6);
-        pageBar.addView(next, nlp);
         panel.addView(pageBar);
-
-        prev.setOnClickListener(v -> {
-            if (trashPage > 1) {
-                trashPage--;
-                trashRefresh.run();
-            }
-        });
-        next.setOnClickListener(v -> {
-            int total = Math.max(1, (trash.size() + PAGE_SIZE - 1) / PAGE_SIZE);
-            if (trashPage < total) {
-                trashPage++;
-                trashRefresh.run();
-            }
-        });
 
         trashRefresh = new Runnable() {
             public void run() {
@@ -905,13 +1079,9 @@ public class MainActivity extends Activity {
                     });
                 }
 
-                int totalPage = Math.max(1, (filtered.size() + PAGE_SIZE - 1) / PAGE_SIZE);
-                if (trashPage > totalPage) trashPage = totalPage;
-                int from = (trashPage - 1) * PAGE_SIZE;
-                int to = Math.min(from + PAGE_SIZE, filtered.size());
-                pageInfo.setText("共" + filtered.size() + "条 第" + trashPage + "/" + totalPage + "页");
-                prev.setEnabled(trashPage > 1);
-                next.setEnabled(trashPage < totalPage);
+                int from = 0;
+                int to = filtered.size();
+                pageInfo.setText("共" + filtered.size() + "条");
 
                 if (from >= filtered.size()) {
                     TextView e = new TextView(MainActivity.this);
@@ -941,6 +1111,15 @@ public class MainActivity extends Activity {
                     phone.setTextSize(13);
                     phone.setTextColor(BLUE);
                     phone.setTypeface(null, android.graphics.Typeface.BOLD);
+                    final String oneNum = r.allNumbers().isEmpty() ? "" : r.allNumbers().get(0);
+                    phone.setOnClickListener(v -> {
+                        if (oneNum.length() > 0) dial(oneNum);
+                    });
+                    phone.setOnLongClickListener(v -> {
+                        copy(join(r.allNumbers()));
+                        toast("号码已复制");
+                        return true;
+                    });
                     l1.addView(phone, new LinearLayout.LayoutParams(0,
                             ViewGroup.LayoutParams.WRAP_CONTENT, 1));
                     TextView date = new TextView(MainActivity.this);
@@ -972,6 +1151,7 @@ public class MainActivity extends Activity {
                     Button restore = circleBtn("恢", GREEN);
                     restore.setOnClickListener(v -> {
                         trash.remove(r);
+                        unPermDeleted(r);                      // 恢复就不算彻底删除了
                         r.delTime = 0;
                         r.time = System.currentTimeMillis();   // 恢复算一次改动，盖过云端那条旧的删除记录
                         records.add(r);
@@ -987,8 +1167,10 @@ public class MainActivity extends Activity {
                             .setTitle("永久删除").setMessage("删除后无法找回，确定？")
                             .setPositiveButton("删除", (d, w) -> {
                                 trash.remove(r);
+                                markPermDeleted(r);      // 记住“这条彻底删了”，云端和别的手机都别再送回来
                                 Store.save(MainActivity.this, true, trash);
                                 trashRefresh.run();
+                                schedulePush();          // 马上把这条墓碑传上去
                             })
                             .setNegativeButton("取消", null).show());
                     LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(30), dp(30));
@@ -1472,7 +1654,34 @@ public class MainActivity extends Activity {
             String sh = cfg("share_pwd");  // 老配置里只有哈希，先沿用
             if (sh.length() > 0) o.put("share", sh);
         }
+        // 彻底删掉的记录：id + 号码指纹都写进去，自己这份文件里也不再带上这些记录
+        JSONArray perm = new JSONArray();
+        synchronized (permDeleted) {
+            for (Long id : permDeleted) perm.put(id);
+        }
+        o.put("deleted", perm);
+        JSONArray permNum = new JSONArray();
+        synchronized (permNums) {
+            for (String k : permNums) permNum.put(k);
+        }
+        o.put("deletedNum", permNum);
+        o.put("records", dropPermDeleted(o.optJSONArray("records")));
+        o.put("trash", dropPermDeleted(o.optJSONArray("trash")));
         return o.toString(2);
+    }
+
+    /** 上传前把已彻底删除的从数组里剔掉 */
+    private JSONArray dropPermDeleted(JSONArray arr) {
+        JSONArray out = new JSONArray();
+        if (arr == null) return out;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject j = arr.optJSONObject(i);
+            if (j == null) continue;
+            Record r = Record.fromJson(j);
+            if (isPermDeleted(r)) continue;
+            out.put(j);
+        }
+        return out;
     }
 
     /** 云端某个名字的文件是否被占用：null=没人用；""=能用；否则返回占用原因 */
@@ -2044,7 +2253,7 @@ public class MainActivity extends Activity {
                                 remote = giteeGet(repo, file, token);
                             } catch (Exception ignored) {
                             }
-                            if (!remoteSameRecords(remote, text)) giteePut(repo, file, token, text);
+                            if (!sameBackup(remote, text)) giteePut(repo, file, token, text);
                             synchronized (MainActivity.this) {
                                 saveSnap(file, false, records);
                                 saveSnap(file, true, trash);
@@ -2064,20 +2273,17 @@ public class MainActivity extends Activity {
     }
 
     /** 云端那份的 records 和本地一模一样就不用再写一次 */
-    private boolean remoteSameRecords(String remote, String text) {
+    /** 云端那份和本地这份内容是不是一样（records / 回收站 / 彻底删除名单都要比） */
+    private boolean sameBackup(String remote, String text) {
         if (remote == null || remote.trim().length() == 0) return false;
         try {
             Object rj = new JSONTokener(remote).nextValue();
+            if (!(rj instanceof JSONObject)) return false;
+            JSONObject a = (JSONObject) rj;
             JSONObject b = new JSONObject(text);
-            String rr;
-            if (rj instanceof JSONObject) {
-                rr = String.valueOf(((JSONObject) rj).opt("records"));
-            } else if (rj instanceof JSONArray) {
-                rr = rj.toString();
-            } else {
-                rr = "";
-            }
-            return rr.equals(String.valueOf(b.opt("records")));
+            return String.valueOf(a.opt("records")).equals(String.valueOf(b.opt("records")))
+                    && String.valueOf(a.opt("trash")).equals(String.valueOf(b.opt("trash")))
+                    && String.valueOf(a.opt("deleted")).equals(String.valueOf(b.opt("deleted")));
         } catch (Exception e) {
             return false;
         }
@@ -2131,23 +2337,7 @@ public class MainActivity extends Activity {
                             return;
                         }
                     }
-                    if (remote != null && remote.trim().length() > 0) {
-                        try {
-                            Object remoteJson = new JSONTokener(remote).nextValue();
-                            JSONObject b = new JSONObject(text);
-                            String remoteRecords;
-                            if (remoteJson instanceof JSONObject) {
-                                remoteRecords = String.valueOf(((JSONObject) remoteJson).opt("records"));
-                            } else if (remoteJson instanceof JSONArray) {
-                                remoteRecords = remoteJson.toString();
-                            } else {
-                                remoteRecords = "";
-                            }
-                            if (remoteRecords.equals(String.valueOf(b.opt("records")))) return;
-                        } catch (Exception ignored) {
-                            // 远端格式异常时不要阻止上传
-                        }
-                    }
+                    if (sameBackup(remote, text)) return;    // 完全一样就不用再写一次
                     giteePut(repo, file, token, text);
                     synchronized (MainActivity.this) {
                         saveSnap(file, false, records);
@@ -2251,6 +2441,51 @@ public class MainActivity extends Activity {
             return false;
         }
         boolean changed = false;
+        // 云端那份里带上来的「彻底删除」名单：并进本机，谁也别再送回来
+        boolean gotPerm = false;
+        try {
+            JSONObject root = new JSONObject(remote);
+            JSONArray arr = root.optJSONArray("deleted");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    long id = arr.optLong(i, 0);
+                    if (id == 0) continue;
+                    synchronized (permDeleted) {
+                        if (permDeleted.add(id)) gotPerm = true;
+                    }
+                }
+            }
+            JSONArray arrNum = root.optJSONArray("deletedNum");
+            if (arrNum != null) {
+                for (int i = 0; i < arrNum.length(); i++) {
+                    String k = arrNum.optString(i, "").trim();
+                    if (k.length() == 0) continue;
+                    synchronized (permNums) {
+                        if (permNums.add(k)) gotPerm = true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        if (gotPerm) savePermDeleted();
+        boolean permChanged = false;
+        synchronized (permDeleted) {
+            if (!permDeleted.isEmpty() || !permNums.isEmpty()) {
+                for (int i = records.size() - 1; i >= 0; i--) {
+                    if (isPermDeleted(records.get(i))) {
+                        records.remove(i);
+                        permChanged = true;
+                    }
+                }
+                for (int i = trash.size() - 1; i >= 0; i--) {
+                    if (isPermDeleted(trash.get(i))) {
+                        trash.remove(i);
+                        permChanged = true;
+                    }
+                }
+            }
+        }
+        changed = permChanged;
         synchronized (this) {
                 Map<Long, Record> remoteRec = new HashMap<>();
                 for (Record r : rc) remoteRec.put(r.id, r);
@@ -2267,6 +2502,11 @@ public class MainActivity extends Activity {
                 // 1) 云端回收站里有这条：另一台手机删了，本机列表里跟着去掉
                 for (int i = records.size() - 1; i >= 0; i--) {
                     Record r = records.get(i);
+                    if (isPermDeleted(r)) {              // 已经彻底删过，别再进回收站
+                        records.remove(i);
+                        changed = true;
+                        continue;
+                    }
                     Record gone = remoteTrash.get(r.id);
                     if (gone == null) gone = trashByNum.get(numKey(r));          // id 对不上时按号码认人
                     if (gone == null) continue;
@@ -2291,10 +2531,11 @@ public class MainActivity extends Activity {
                     changed = true;
                 }
 
-                // 3) 云端新增 / 另一台改过的记录（本机删掉的不要）
+                // 3) 云端新增 / 另一台改过的记录（本机删掉、彻底删掉的都不要）
                 Map<String, Boolean> haveNum = new HashMap<>();
                 for (Record r : records) haveNum.put(numKey(r), true);
                 for (Record r : rc) {
+                    if (isPermDeleted(r)) continue;
                     Record mine = localTrash.get(r.id);
                     if (mine == null) mine = localTrashByNum.get(numKey(r));
                     if (mine != null && mine.delTime >= r.time) continue;
@@ -2312,8 +2553,9 @@ public class MainActivity extends Activity {
                     }
                 }
 
-                // 4) 云端回收站新增 / 更新（同一个客户只留一条）
+                // 4) 云端回收站新增 / 更新（同一个客户只留一条，彻底删死的不要）
                 for (Record r : rt) {
+                    if (isPermDeleted(r)) continue;
                     int idx = indexById(trash, r.id);
                     if (idx >= 0) {
                         if (r.delTime > trash.get(idx).delTime) {
@@ -3756,7 +3998,7 @@ public class MainActivity extends Activity {
     /** 同事页：只显示侧边栏里打了√的人，右下角一个回收站图标（和主页一样） */
     private View peerListPage() {
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.WHITE);
+        root.setBackgroundColor(BG);       // 和主页同底色，白卡片才看得出来
         final ScrollView sv = new ScrollView(this);
         sv.setFillViewport(true);
         final LinearLayout col = new LinearLayout(this);
@@ -4009,54 +4251,7 @@ public class MainActivity extends Activity {
             emptyHint(holder, "他的回收站是空的");
             return;
         }
-        for (Record r : list) {
-            LinearLayout item = new LinearLayout(this);
-            item.setOrientation(LinearLayout.VERTICAL);
-            item.setPadding(dp(6), dp(10), dp(6), dp(10));
-            item.setBackground(round(Color.parseColor("#f7f9fc"), 10));
-            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            ilp.bottomMargin = dp(8);
-            item.setLayoutParams(ilp);
-
-            LinearLayout l1 = new LinearLayout(this);
-            l1.setGravity(Gravity.CENTER_VERTICAL);
-            TextView p = new TextView(this);
-            p.setText(join(r.allNumbers()));
-            p.setTextSize(13);
-            p.setTextColor(Color.parseColor("#98a2b3"));
-            l1.addView(p, new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-            TextView d = new TextView(this);
-            d.setText(r.delTime > 0 ? "删除于 " + fmt(r.delTime) : "");
-            d.setTextSize(10);
-            d.setTextColor(LIGHT);
-            l1.addView(d);
-            item.addView(l1);
-
-            LinearLayout l2 = new LinearLayout(this);
-            l2.setGravity(Gravity.CENTER_VERTICAL);
-            if (r.village != null && r.village.length() > 0) {
-                TextView tag = new TextView(this);
-                tag.setText(r.village);
-                tag.setTextSize(10);
-                tag.setTextColor(Color.parseColor("#475467"));
-                tag.setBackground(round(Color.parseColor("#eef2f7"), 4));
-                tag.setPadding(dp(5), dp(1), dp(5), dp(1));
-                l2.addView(tag);
-            }
-            TextView a = new TextView(this);
-            a.setText("账号:" + (r.account == null || r.account.length() == 0 ? "—" : r.account)
-                    + "　上门" + r.visits + "次");
-            a.setTextSize(11);
-            a.setTextColor(SUB);
-            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            alp.leftMargin = dp(5);
-            l2.addView(a, alp);
-            item.addView(l2);
-            holder.addView(item);
-        }
+        for (Record r : list) holder.addView(buildRow(r, false, true, true));
     }
 
     private boolean peerOpen = false;
@@ -4229,64 +4424,7 @@ public class MainActivity extends Activity {
             showPeerEmpty(holder);
             return;
         }
-        for (Record r : list) {
-            LinearLayout item = new LinearLayout(this);
-            item.setOrientation(LinearLayout.VERTICAL);
-            item.setPadding(dp(2), dp(8), dp(2), dp(8));
-
-            LinearLayout l1 = new LinearLayout(this);
-            l1.setGravity(Gravity.CENTER_VERTICAL);
-            final String phone = join(r.allNumbers());
-            TextView p = new TextView(this);
-            p.setText(phone);
-            p.setTextSize(17);
-            p.setTextColor(BLUE);
-            p.setTypeface(null, android.graphics.Typeface.BOLD);
-            p.setOnClickListener(v -> dial(phone));
-            l1.addView(p, new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-            TextView d = new TextView(this);
-            d.setText(fmt(r.time));
-            d.setTextSize(10);
-            d.setTextColor(LIGHT);
-            l1.addView(d);
-            item.addView(l1);
-
-            String[] c = villageColor(r.village);
-            LinearLayout l2 = new LinearLayout(this);
-            l2.setGravity(Gravity.CENTER_VERTICAL);
-            l2.setPadding(0, dp(4), 0, 0);
-            // 谁上传的：一眼看出这条是哪个伙计的
-            if (r.owner != null && r.owner.length() > 0) {
-                TextView who = new TextView(this);
-                who.setText(r.owner);
-                who.setTextSize(10);
-                who.setTextColor(Color.WHITE);
-                who.setBackground(round(Color.parseColor("#475467"), 4));
-                who.setPadding(dp(5), dp(1), dp(5), dp(1));
-                l2.addView(who);
-            }
-            TextView tag = new TextView(this);
-            tag.setText(r.village);
-            tag.setTextSize(10);
-            tag.setTextColor(Color.parseColor(c[1]));
-            tag.setBackground(round(Color.parseColor(c[0]), 4));
-            tag.setPadding(dp(5), dp(1), dp(5), dp(1));
-            LinearLayout.LayoutParams tgp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            tgp.leftMargin = dp(5);
-            l2.addView(tag, tgp);
-            TextView a = new TextView(this);
-            a.setText("账号:" + (r.account.length() > 0 ? r.account : "—") + "　上门" + r.visits + "次");
-            a.setTextSize(11);
-            a.setTextColor(SUB);
-            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            alp.leftMargin = dp(5);
-            l2.addView(a, alp);
-            item.addView(l2);
-            holder.addView(item);
-        }
+        for (Record r : list) holder.addView(buildRow(r, false, true, false));
     }
 
     // ==================== 复制 / 拨号 ====================
@@ -4467,9 +4605,13 @@ public class MainActivity extends Activity {
     private Button iconBtn(String emoji) {
         Button b = new Button(this);
         b.setText(emoji);
-        b.setTextSize(13);
+        b.setTextSize(12);
         b.setAllCaps(false);
         b.setPadding(0, 0, 0, 0);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
         b.setBackground(round(ICON_BG, 8));
         return b;
     }
