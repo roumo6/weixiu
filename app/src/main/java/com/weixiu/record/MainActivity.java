@@ -1900,7 +1900,10 @@ public class MainActivity extends Activity {
         AlertDialog.Builder b = new AlertDialog.Builder(this);
         b.setTitle("发现新版本 " + remoteName);
         b.setMessage("更新内容：\n" + log);
-        b.setPositiveButton("下载更新", (d, w) -> downloadUpdate(apkUrl));
+        b.setPositiveButton("下载更新", (d, w) -> {
+            if (!askInstallPermission()) return;      // 没开安装权限：先去开，别等下载完才拦
+            downloadUpdate(apkUrl);
+        });
         b.setNeutralButton("本版不再提示", (d, w) ->
                 getSharedPreferences("weixiu_store", MODE_PRIVATE)
                         .edit().putInt("skip_ver", remoteCode).apply());
@@ -2032,6 +2035,29 @@ public class MainActivity extends Activity {
             try { if (in != null) in.close(); } catch (Exception ignored) { }
             if (conn != null) conn.disconnect();
         }
+    }
+
+    /** 下载之前先确认能装：没开「安装未知应用」直接引导去开，返回 false 表示先别下 */
+    private boolean askInstallPermission() {
+        if (Build.VERSION.SDK_INT < 26) return true;
+        try {
+            if (getPackageManager().canRequestPackageInstalls()) return true;
+        } catch (Exception ignored) {
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("先开安装权限")
+                .setMessage("更新要先允许「维护记录」安装应用。\n点「去开启」把开关打开，回来再点「下载更新」就会直接下、下完自动装。")
+                .setPositiveButton("去开启", (d, w) -> {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:" + getPackageName())));
+                    } catch (Exception e) {
+                        toast("请到系统设置里打开「安装未知应用」");
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+        return false;
     }
 
     /** 拉起系统安装界面；没开「安装未知应用」时引导去开 */
