@@ -17,6 +17,7 @@ public class Record {
     public int visits = 1;                      // 累计上门次数
     public List<Long> history = new ArrayList<>();    // 每次上门的时间
     public long delTime;                        // 删除时间（只有回收站里的记录才有）
+    public long updTime;                        // 最后一次改动时间（改号码/地址/上门都算），同步时靠它判断谁新
     /** 这条记录来自谁（只有拉来的同事记录才有，不写进自己的备份） */
     public String owner = "";
 
@@ -31,6 +32,7 @@ public class Record {
         this.time = System.currentTimeMillis();
         this.visits = 1;
         this.history.add(this.time);
+        this.updTime = this.time;
     }
 
     /** 这条记录涉及的全部号码（账号 + 手机号），用来查重和复制 */
@@ -58,6 +60,7 @@ public class Record {
         for (Long t : history) hs.put(t);
         o.put("history", hs);
         if (delTime > 0) o.put("delTime", delTime);
+        if (updTime > 0) o.put("updTime", updTime);
         return o;
     }
 
@@ -88,6 +91,7 @@ public class Record {
         }
         if (r.history.isEmpty()) r.history.add(r.time);
         r.delTime = o.optLong("delTime", 0);
+        r.updTime = o.optLong("updTime", 0);
         return r;
     }
 }
