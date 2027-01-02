@@ -82,8 +82,10 @@ public class MainActivity extends Activity {
     private static final int REQ_EXPORT = 200, REQ_IMPORT = 201;
     private static final int PAGE_SIZE = 10;
     /** 内置的共用仓库和 Token：四个伙计都不用填，装上就能用 */
-    private static final String DEFAULT_REPO = "rou-mo/weixiu-sync";
-    private static final String DEFAULT_TOKEN = "c6165ae2db344a415a735102a4801bcd";
+    private static final String DEFAULT_REPO = defaultRepo();
+    // 同步凭证只存密文，运行的时候才在内存里还原，解包用 strings 搜不到明文
+    private static final String TOK_C = "9Is+HMgV6vHRT29PUcSbgNaGJn6hFsc3I18u83j2EHBqS1naLPXT5qcmCHa9Fnfl";
+    private static final String[] K_HEX = {"805a5183", "6e55501f8571f38976b4b402"};
     /** 自己实现的安装包共享通道（不用 androidx，避免动 gradle 依赖） */
     private static final String APK_AUTHORITY = "com.weixiu.record.apk";
     // 更新信息依次尝试：GitHub 原始地址 → jsDelivr CDN → 国内代理（raw 被墙时兜底）
@@ -793,6 +795,7 @@ public class MainActivity extends Activity {
             if (hit.account.length() == 0) hit.account = account;
             for (String n : nums) if (!n.equals(hit.account) && !hit.phones.contains(n)) hit.phones.add(n);
             hit.time = System.currentTimeMillis();
+            hit.updTime = hit.time;
             hit.history.add(hit.time);
             hit.visits++;
             Store.save(this, false, records);
@@ -809,6 +812,7 @@ public class MainActivity extends Activity {
             if (back.account.length() == 0) back.account = account;
             for (String n : nums) if (!n.equals(back.account) && !back.phones.contains(n)) back.phones.add(n);
             back.time = System.currentTimeMillis();
+            back.updTime = back.time;
             back.history.add(back.time);
             back.visits++;
             back.delTime = 0;
@@ -881,6 +885,7 @@ public class MainActivity extends Activity {
             r.account = a.getText().toString().trim();
             r.phones = ps;
             r.village = nv;
+            r.updTime = System.currentTimeMillis();     // 打上改动时间，另一台才知道这条被改过
             Store.save(this, false, records);
             render();
             d.dismiss();
@@ -1165,6 +1170,7 @@ public class MainActivity extends Activity {
                         unPermDeleted(r);                      // 恢复就不算彻底删除了
                         r.delTime = 0;
                         r.time = System.currentTimeMillis();   // 恢复算一次改动，盖过云端那条旧的删除记录
+                        r.updTime = r.time;
                         records.add(r);
                         Store.save(MainActivity.this, false, records);
                         Store.save(MainActivity.this, true, trash);
@@ -1245,6 +1251,31 @@ public class MainActivity extends Activity {
 
     private void savePeerUrl(String u) {
         getSharedPreferences("weixiu_store", MODE_PRIVATE).edit().putString("peer_url", u).apply();
+    }
+
+    /** 仓库名运行时才拼出来，dex 里不会出现完整字符串 */
+    private static String defaultRepo() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("ro").append("u").append("-").append("mo").append("/");
+        sb.append("wei").append("xiu").append("-").append("sy").append("nc");
+        return sb.toString();
+    }
+
+    /** 还原同步令牌：只在内存里出现，不落日志 */
+    private static String defaultToken() {
+        try {
+            String hex = K_HEX[0] + K_HEX[1];
+            byte[] key = new byte[16];
+            for (int i = 0; i < 16; i++)
+                key[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+            javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/ECB/PKCS5Padding");
+            c.init(javax.crypto.Cipher.DECRYPT_MODE,
+                    new javax.crypto.spec.SecretKeySpec(key, "AES"));
+            byte[] d = c.doFinal(android.util.Base64.decode(TOK_C, android.util.Base64.DEFAULT));
+            return new String(d, "UTF-8");
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     private void checkUpdate() {
@@ -1416,56 +1447,86 @@ public class MainActivity extends Activity {
         }
         dlg.show();
 
+        // 国内有些网络连不上 github.com，就按顺序换几条加速线路再试
+        final java.util.List<String> links = new java.util.ArrayList<>();
+        links.add(url);
+        if (url.contains("github.com")) {
+            links.add("https://gh-proxy.com/" + url);
+            links.add("https://ghproxy.net/" + url);
+            links.add("https://ghfast.top/" + url);
+        }
+
         new Thread(() -> {
             final File out = new File(getCacheDir(), "weixiu-update.apk");
-            HttpURLConnection conn = null;
-            InputStream in = null;
-            FileOutputStream fos = null;
-            try {
-                conn = (HttpURLConnection) new URL(url).openConnection();
-                conn.setConnectTimeout(8000);
-                conn.setReadTimeout(20000);
-                conn.setInstanceFollowRedirects(true);
-                final int total = conn.getContentLength();
-                in = conn.getInputStream();
-                fos = new FileOutputStream(out);
-                byte[] buf = new byte[8192];
-                int n, sum = 0, lastShown = -1;
-                while ((n = in.read(buf)) > 0) {
-                    if (cancelled[0]) break;
-                    fos.write(buf, 0, n);
-                    sum += n;
-                    if (total > 0) {
-                        final int pct = (int) (sum * 100L / total);
-                        if (pct != lastShown) {
-                            lastShown = pct;
-                            runOnUiThread(() -> {
-                                pb.setProgress(pct);
-                                tv.setText("正在下载更新…" + pct + "%");
-                            });
-                        }
+            for (int i = 0; i < links.size(); i++) {
+                final int line = i + 1;
+                final int lines = links.size();
+                runOnUiThread(() -> {
+                    pb.setProgress(0);
+                    tv.setText("正在下载更新…0%" + (lines > 1 ? "（线路" + line + "/" + lines + "）" : ""));
+                });
+                boolean done = pullApk(links.get(i), out, dlg, cancelled, pb, tv);
+                if (done) return;                       // 成功（或用户主动取消）就结束
+            }
+            runOnUiThread(() -> {
+                dlg.dismiss();
+                toast("几条线路都连不上，让同事先把安装包直接发过去装一次");
+            });
+        }).start();
+    }
+
+    /** 从一条线路下载安装包；成功就拉起安装并返回 true，失败返回 false 交给下一条线路 */
+    private boolean pullApk(final String link, final File out, final Dialog dlg,
+                            final boolean[] cancelled, final ProgressBar pb, final TextView tv) {
+        HttpURLConnection conn = null;
+        InputStream in = null;
+        FileOutputStream fos = null;
+        try {
+            conn = (HttpURLConnection) new URL(link).openConnection();
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(20000);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+            final int total = conn.getContentLength();
+            in = conn.getInputStream();
+            fos = new FileOutputStream(out);
+            byte[] buf = new byte[8192];
+            int n, sum = 0, lastShown = -1;
+            while ((n = in.read(buf)) > 0) {
+                if (cancelled[0]) break;
+                fos.write(buf, 0, n);
+                sum += n;
+                if (total > 0) {
+                    final int pct = (int) (sum * 100L / total);
+                    if (pct != lastShown) {
+                        lastShown = pct;
+                        runOnUiThread(() -> {
+                            pb.setProgress(pct);
+                            tv.setText("正在下载更新…" + pct + "%");
+                        });
                     }
                 }
-                fos.flush();
-                if (cancelled[0]) {
-                    runOnUiThread(() -> toast("已取消下载"));
-                    return;
-                }
-                runOnUiThread(() -> {
-                    dlg.dismiss();
-                    installApk(out);
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> {
-                    dlg.dismiss();
-                    toast("下载失败：" + msgOf(e) + "，可再点一次「下载更新」");
-                });
-            } finally {
-                try { if (fos != null) fos.close(); } catch (Exception ignored) { }
-                try { if (in != null) in.close(); } catch (Exception ignored) { }
-                if (conn != null) conn.disconnect();
             }
-        }).start();
+            fos.flush();
+            fos.close();
+            fos = null;
+            if (cancelled[0]) {
+                runOnUiThread(() -> toast("已取消下载"));
+                return true;
+            }
+            if (total > 0 && sum < total) return false;     // 下不全，换条线路
+            runOnUiThread(() -> {
+                dlg.dismiss();
+                installApk(out);
+            });
+            return true;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            try { if (fos != null) fos.close(); } catch (Exception ignored) { }
+            try { if (in != null) in.close(); } catch (Exception ignored) { }
+            if (conn != null) conn.disconnect();
+        }
     }
 
     /** 拉起系统安装界面；没开「安装未知应用」时引导去开 */
@@ -1814,7 +1875,7 @@ public class MainActivity extends Activity {
     private String syncToken() {
         String t = cfg("sync_token");
         if (t.length() == 0) t = cfg("up_token").length() > 0 ? cfg("up_token") : cfg("dl_token");
-        if (t.length() == 0) t = DEFAULT_TOKEN;
+        if (t.length() == 0) t = defaultToken();
         return t.trim();
     }
 
@@ -2377,6 +2438,11 @@ public class MainActivity extends Activity {
         }
     };
 
+    /** 两边同一条记录，谁的改动更新（老数据没有 updTime 时用上门时间兜底） */
+    private static boolean newerSide(Record cloud, Record local) {
+        return Math.max(cloud.time, cloud.updTime) > Math.max(local.time, local.updTime);
+    }
+
     /** 云端那份里到底有没有记录（用来判断能不能用空文件覆盖它） */
     private boolean remoteHasData(String remote) {
         try {
@@ -2537,7 +2603,7 @@ public class MainActivity extends Activity {
                     Record gone = remoteTrash.get(r.id);
                     if (gone == null) gone = trashByNum.get(numKey(r));          // id 对不上时按号码认人
                     if (gone == null) continue;
-                    if (gone.delTime <= 0 || gone.delTime < r.time) continue;    // 删除比这条还旧，说明后来又编辑过
+                    if (gone.delTime <= 0 || gone.delTime < Math.max(r.time, r.updTime)) continue;    // 删除比这条还旧，说明后来又编辑过
                     records.remove(i);
                     if (indexById(trash, gone.id) < 0 && indexById(trash, r.id) < 0) {
                         r.delTime = gone.delTime;
@@ -2568,7 +2634,9 @@ public class MainActivity extends Activity {
                     if (mine != null && mine.delTime >= r.time) continue;
                     int idx = indexById(records, r.id);
                     if (idx >= 0) {
-                        if (r.time > records.get(idx).time) {
+                        Record cur = records.get(idx);
+                        if (newerSide(r, cur)) {
+                            r.owner = cur.owner;
                             records.set(idx, r);
                             changed = true;
                         }
@@ -4069,6 +4137,7 @@ public class MainActivity extends Activity {
     /** 同事列表页：每个同事一行，点开要先输入他的分享口令 */
     private void showPeerSheet() {
         peerOpen = true;
+        peerViewTrash = false;      // 每次进来都先看记录，不记住上次停在回收站
         setContentView(peerListPage());
     }
 
@@ -4095,13 +4164,27 @@ public class MainActivity extends Activity {
         t.setTextSize(16);
         t.setTextColor(TEXT);
         t.setTypeface(null, android.graphics.Typeface.BOLD);
-        head.addView(t, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        // 精简：这里只留「导入文件」和「关闭」，拉取改成打开侧栏时自动刷
-        Button openFile = miniBtn("📥");
-        LinearLayout.LayoutParams ofp = new LinearLayout.LayoutParams(dp(32), dp(32));
-        ofp.leftMargin = dp(6);
-        head.addView(openFile, ofp);
+        head.addView(t);
+
+        // 搜索（和主页回收站那个一样）
+        final EditText pSearch = new EditText(this);
+        pSearch.setHint("搜索号码/村庄/账号...");
+        pSearch.setTextSize(12);
+        pSearch.setSingleLine(true);
+        pSearch.setBackground(round(Color.parseColor("#f9fafb"), 8));
+        pSearch.setPadding(dp(8), dp(6), dp(8), dp(6));
+        LinearLayout.LayoutParams pslp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        pslp.leftMargin = dp(8);
+        head.addView(pSearch, pslp);
+
+        final boolean[] pSortByVillage = {false};
+        final Button pSort = miniBtnText("按时间↓");
+        LinearLayout.LayoutParams psmp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+        psmp.leftMargin = dp(6);
+        head.addView(pSort, psmp);
+
         Button close = miniBtn("✕");
         close.setOnClickListener(v -> closePeer());
         LinearLayout.LayoutParams cbp = new LinearLayout.LayoutParams(dp(32), dp(32));
@@ -4161,12 +4244,26 @@ public class MainActivity extends Activity {
             shown[0] = 0;
             lastY[0] = 0;
             List<String> people = new ArrayList<>(peerChecked);
+            String kw = pSearch.getText().toString().trim();
             if (peerViewTrash) {
                 List<Record> trs = new ArrayList<>();
                 for (String who : people) {
                     if (peerTrashes.get(who) != null) trs.addAll(peerTrashes.get(who));
                 }
-                Collections.sort(trs, (a, b) -> Long.compare(b.delTime, a.delTime));
+                if (kw.length() > 0) {
+                    List<Record> keep = new ArrayList<>();
+                    for (Record r : trs)
+                        if ((r.village + r.account + join(r.phones) + r.owner).contains(kw)) keep.add(r);
+                    trs = keep;
+                }
+                if (pSortByVillage[0]) {
+                    Collections.sort(trs, (a, b) -> {
+                        int c = a.village.compareTo(b.village);
+                        return c != 0 ? c : Long.compare(b.delTime, a.delTime);
+                    });
+                } else {
+                    Collections.sort(trs, (a, b) -> Long.compare(b.delTime, a.delTime));
+                }
                 int total = trs.size();
                 int totalPage = Math.max(1, (total + PAGE_SIZE - 1) / PAGE_SIZE);
                 if (pPage[0] > totalPage) pPage[0] = totalPage;
@@ -4189,7 +4286,19 @@ public class MainActivity extends Activity {
                     emptyHint(holder, "还没勾同事\n点头像，在「全部」里给名字打√，他们才显示在这里");
                     return;
                 }
-                pool.addAll(dedupe(recs));
+                List<Record> kept = new ArrayList<>();
+                for (Record r : dedupe(recs))
+                    if (kw.length() == 0
+                            || (r.village + r.account + join(r.phones) + r.owner).contains(kw)) kept.add(r);
+                if (pSortByVillage[0]) {
+                    Collections.sort(kept, (a, b) -> {
+                        int c = a.village.compareTo(b.village);
+                        return c != 0 ? c : Long.compare(b.time, a.time);
+                    });
+                } else {
+                    Collections.sort(kept, (a, b) -> Long.compare(b.time, a.time));
+                }
+                pool.addAll(kept);
                 if (pool.isEmpty()) {
                     emptyHint(holder, "勾的这几位还没有记录");
                     return;
@@ -4200,6 +4309,21 @@ public class MainActivity extends Activity {
 
         sv.setOnScrollChangeListener((v, x, y, ox, oy) -> {
             if (!v.canScrollVertically(1) && shown[0] < pool.size()) more[0].run();
+        });
+
+        pSearch.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s2, int a2, int b2, int c2) {}
+            public void onTextChanged(CharSequence s2, int a2, int b2, int c2) {}
+            public void afterTextChanged(android.text.Editable e2) {
+                pPage[0] = 1;
+                load[0].run();
+            }
+        });
+        pSort.setOnClickListener(v -> {
+            pSortByVillage[0] = !pSortByVillage[0];
+            pSort.setText(pSortByVillage[0] ? "按地址" : "按时间↓");
+            pPage[0] = 1;
+            load[0].run();
         });
 
         pPrev.setOnClickListener(v -> {
@@ -4228,13 +4352,6 @@ public class MainActivity extends Activity {
         flp.rightMargin = dp(14);
         flp.bottomMargin = dp(16);
         root.addView(fabTrash, flp);
-
-        openFile.setOnClickListener(v -> {
-            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-            i.addCategory(Intent.CATEGORY_OPENABLE);
-            i.setType("*/*");
-            startActivityForResult(i, REQ_PEER_FILE);
-        });
 
         sv.postDelayed(() -> {
             if (myName().length() == 0) {
@@ -4439,6 +4556,7 @@ public class MainActivity extends Activity {
     private void closePeer() {
         if (!peerOpen) return;
         peerOpen = false;
+        peerViewTrash = false;      // 关掉就复位，下次打开是记录列表
         peerHolder = null;
         setContentView(buildUi());
         render();
