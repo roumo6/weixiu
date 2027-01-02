@@ -2,5 +2,5 @@
   "versionCode": 57,
   "versionName": "2.1.54",
   "apkUrl": "https://github.com/roumo6/weixiu/releases/latest/download/app-debug.apk",
-  "updateLog": "修好删除同步：一台手机删掉记录，另一台下拉后这条也跟着消失进回收站，不再被恢复回来；上传前先吸收另一台的删除，避免互相覆盖。"
+  "updateLog": "同事页加上搜索框和按时间/按地址排序，去掉顶部导入图标。"
 }
