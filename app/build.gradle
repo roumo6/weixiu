@@ -10,8 +10,8 @@ android {
         applicationId "com.weixiu.record"
         minSdk 24
         targetSdk 33
-        versionCode 40
-        versionName "2.1.39"
+        versionCode 44
+        versionName "2.1.42"
     }
 
     // 固定签名：保证每次自动构建出来的包签名一致，才能覆盖安装、后台更新
