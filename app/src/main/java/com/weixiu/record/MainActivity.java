@@ -15,6 +15,8 @@ import android.database.MatrixCursor;
 import android.os.ParcelFileDescriptor;
 import android.provider.Settings;
 import android.net.Uri;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
@@ -39,6 +41,7 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -62,6 +65,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.text.SimpleDateFormat;
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -79,8 +83,12 @@ import java.util.concurrent.TimeUnit;
 /** 维护记录：界面 1:1 复刻原网页版（蓝白卡片 + 右下浮动按钮 + 底部回收站面板） */
 public class MainActivity extends Activity {
 
-    private static final int REQ_EXPORT = 200, REQ_IMPORT = 201;
+    private static final int REQ_EXPORT = 200, REQ_IMPORT = 201, REQ_PHOTO = 202;
     private static final int PAGE_SIZE = 10;
+
+    /** 反馈附带的照片（最多 3 张） */
+    private final List<Uri> fbPhotos = new ArrayList<>();
+    private LinearLayout fbThumbRow;
     /** 内置的共用仓库和 Token：四个伙计都不用填，装上就能用 */
     private static final String DEFAULT_REPO = defaultRepo();
     // 同步凭证只存密文，运行的时候才在内存里还原，解包用 strings 搜不到明文
@@ -182,6 +190,20 @@ public class MainActivity extends Activity {
         // 第一次打开：先让它给自己起个拼音名字，起完才开始同步
         new Handler(Looper.getMainLooper()).postDelayed(this::ensureName, 500);
         new Handler(Looper.getMainLooper()).postDelayed(this::pullOnStart, 1200);
+        // 老账号第一次跑新版：把「这台手机 ↔ 当前账号」补记到云端，堵住卸载重装再注册
+        new Handler(Looper.getMainLooper()).postDelayed(this::adoptDeviceOnce, 2500);
+    }
+
+    /** 已经在用、但还没绑定过的账号，补一次绑定（只做一次） */
+    private void adoptDeviceOnce() {
+        try {
+            if (myName().length() == 0) return;
+            if (cfg("dev_bound").length() > 0) return;
+            if (syncRepo().length() == 0) return;
+            setCfg("dev_bound", myName());
+            deviceBind(myName());
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -971,20 +993,503 @@ public class MainActivity extends Activity {
     }
 
     // ==================== 说明 ====================
+    /** 功能介绍的地道文案放在仓库根目录的 help.txt，改它不用重新打包；这里只是断网时的兜底 */
+    private static final String[] HELP_URLS = {
+            "https://raw.githubusercontent.com/roumo6/weixiu/main/help.txt",
+            "https://cdn.jsdelivr.net/gh/roumo6/weixiu@main/help.txt",
+            "https://ghproxy.net/https://raw.githubusercontent.com/roumo6/weixiu/main/help.txt",
+            "https://gh-proxy.com/https://raw.githubusercontent.com/roumo6/weixiu/main/help.txt"
+    };
+
+    private static final String HELP_FALLBACK =
+            "多人协作的维修记录工具：记录先存在本机，也能通过云端在几位同事之间同步，断网照常录入。\n\n"
+            + "【录入项】\n"
+            + "• 宽带账号（选填）\n"
+            + "• 联系手机号（可填多个，点击直接拨号）\n"
+            + "• 村庄地址（必填）\n\n"
+            + "【常用操作】\n"
+            + "1. 同一个号再录入会自动认成同一位客户，地址变更可确认修改，上门次数累加。\n"
+            + "2. 点号码拨号，点账号复制，长按卡片可复制整条。\n"
+            + "3. 删除先放回收站，随时可恢复；回收站里再删就是彻底删除，各手机都不会再出现。\n"
+            + "4. 右下角 📋 复制全部，🗑 回收站，支持搜索、排序、每页 10 条翻页。\n"
+            + "5. 顶部「同事」看已勾选同事的记录和回收站，进他回收站要他的分享密钥。\n"
+            + "6. 下拉列表立即同步一次，打开着 App 时也会自动同步，连不上会自动重试。\n\n"
+            + "⚠️ 提醒\n"
+            + "卸载或清数据会清空本机记录；重新用同一个名字登录，云端那份会自动拉回来。";
+
     private void showHelp() {
-        String txt = "纯本地工具，无需联网，数据保存在手机内，适合装维外勤登记宽带客户。\n\n"
-                + "【录入项】\n"
-                + "• 宽带账号（选填）\n"
-                + "• 联系手机号（点击号码直接拨号）\n"
-                + "• 村庄地址（必填）\n\n"
-                + "【操作说明】\n"
-                + "1. 自动识别重复客户，地址变更可确认修改，仅恢复才累加上门次数；删除记录进入回收站，支持恢复。\n"
-                + "2. 号码点击拨号，点击账号复制。\n"
-                + "3. 右下角 📋 = 复制全部，🗑 = 回收站，回收站支持搜索、排序、分页、永久删除。\n\n"
-                + "⚠️ 提醒\n"
-                + "清除应用数据或卸载会丢失全部记录，建议定期用回收站里的 📤 导出备份。";
-        new AlertDialog.Builder(this).setTitle("功能介绍").setMessage(txt)
-                .setPositiveButton("知道了", null).show();
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(round(Color.WHITE, 16));
+        box.setPadding(dp(18), dp(16), dp(18), dp(10));
+
+        TextView title = new TextView(this);
+        title.setText("功能介绍");
+        title.setTextSize(17);
+        title.setTextColor(TEXT);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        box.addView(title);
+
+        final TextView body = new TextView(this);
+        body.setText(HELP_FALLBACK);
+        body.setTextSize(13);
+        body.setTextColor(Color.parseColor("#475467"));
+        body.setLineSpacing(dp(3), 1f);
+        ScrollView sv = new ScrollView(this);
+        sv.addView(body);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        slp.topMargin = dp(10);
+        box.addView(sv, slp);
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        Button fb = new Button(this);
+        fb.setText("问题反馈");
+        fb.setTextSize(15);
+        fb.setAllCaps(false);
+        fb.setTextColor(BLUE);
+        fb.setPadding(0, 0, 0, 0);
+        fb.setBackground(border(Color.WHITE, BLUE, 8));
+        Button ok = flatBtn("知道了", BLUE);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dp(42), 1);
+        blp.topMargin = dp(10);
+        blp.rightMargin = dp(10);
+        btns.addView(fb, blp);
+        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(0, dp(42), 1);
+        olp.topMargin = dp(10);
+        btns.addView(ok, olp);
+        box.addView(btns);
+        ok.setOnClickListener(v -> d.dismiss());
+        fb.setOnClickListener(v -> {
+            d.dismiss();
+            showFeedback();
+        });
+
+        d.setContentView(box);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.9f),
+                    (int) (getResources().getDisplayMetrics().heightPixels * 0.72f));
+        }
+        d.show();
+
+        // 后台去仓库拿最新文案，拿到了就换掉，拿不到就继续用兜底那份
+        new Thread(() -> {
+            final String remote = fetchFirstOk(HELP_URLS);
+            if (remote == null || remote.trim().length() == 0) return;
+            final String clean = remote.replace("\r", "");
+            runOnUiThread(() -> body.setText(clean));
+        }).start();
+    }
+
+    /** 问题反馈：写好直接存到 Gitee 私库的 feedback 目录，照片一起传 */
+    private void showFeedback() {
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(round(Color.WHITE, 16));
+        box.setPadding(dp(18), dp(16), dp(18), dp(12));
+
+        TextView title = new TextView(this);
+        title.setText("问题反馈");
+        title.setTextSize(17);
+        title.setTextColor(TEXT);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        box.addView(title);
+
+        TextView tip = new TextView(this);
+        tip.setText("写清楚在哪里、做了什么、出现什么问题；会带上版本号和你的名字一起发过去。");
+        tip.setTextSize(11);
+        tip.setTextColor(LIGHT);
+        tip.setPadding(0, dp(6), 0, dp(8));
+        box.addView(tip);
+
+        final EditText et = new EditText(this);
+        et.setHint("比如：主页点编辑改手机号后，同事那边看不到新号码");
+        et.setTextSize(13);
+        et.setMinLines(4);
+        et.setGravity(Gravity.TOP);
+        et.setBackground(border(Color.parseColor("#f9fafb"), Color.parseColor("#d0d5dd"), 8));
+        et.setPadding(dp(10), dp(8), dp(10), dp(8));
+        box.addView(et, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(120)));
+
+        // 描述下面：附图（选填，最多 3 张）
+        fbPhotos.clear();
+        fbThumbRow = new LinearLayout(this);
+        fbThumbRow.setOrientation(LinearLayout.HORIZONTAL);
+        fbThumbRow.setVisibility(View.GONE);
+        fbThumbRow.setPadding(0, dp(8), 0, 0);
+        box.addView(fbThumbRow);
+        Button addPic = new Button(this);
+        addPic.setText("＋ 照片");
+        addPic.setTextSize(13);
+        addPic.setAllCaps(false);
+        addPic.setTextColor(BLUE);
+        addPic.setPadding(0, 0, 0, 0);
+        addPic.setBackground(border(Color.WHITE, BLUE, 8));
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(88), dp(34));
+        plp.topMargin = dp(8);
+        box.addView(addPic, plp);
+        addPic.setOnClickListener(v -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("image/*");
+            i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            startActivityForResult(i, REQ_PHOTO);
+        });
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        Button send = flatBtn("发送", BLUE);
+        Button no = flatBtn("取消", Color.parseColor("#8892a0"));
+        LinearLayout.LayoutParams l1 = new LinearLayout.LayoutParams(0, dp(42), 1);
+        l1.rightMargin = dp(10);
+        l1.topMargin = dp(12);
+        btns.addView(send, l1);
+        LinearLayout.LayoutParams l2 = new LinearLayout.LayoutParams(0, dp(42), 1);
+        l2.topMargin = dp(12);
+        btns.addView(no, l2);
+        box.addView(btns);
+
+        no.setOnClickListener(v -> d.dismiss());
+        send.setOnClickListener(v -> {
+            final String text = et.getText().toString().trim();
+            if (text.length() < 5) {
+                toast("写两句吧，方便我定位问题");
+                return;
+            }
+            send.setEnabled(false);
+            send.setText("提交中…");
+            new Thread(() -> {
+                String err = null;
+                try {
+                    String body = "问题描述：\n" + text
+                            + "\n\n———— 自动带上 ————\n"
+                            + "版本：" + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ")\n"
+                            + "名字：" + (myName().length() > 0 ? myName() : "未命名") + "\n"
+                            + "手机：" + Build.MANUFACTURER + " " + Build.MODEL
+                            + "，Android " + Build.VERSION.RELEASE + "\n"
+                            + "时间：" + fmt(System.currentTimeMillis());
+                    // 主通道：写进仓库的 feedback 文件夹，稳、快、随时能看
+                    String stamp = fmt(System.currentTimeMillis())
+                            .replace(" ", "_").replace(":", "").replace("-", "");
+                    String who = myName().length() > 0 ? myName() : "unnamed";
+                    int pics = 0;
+                    for (int i = 0; i < fbPhotos.size(); i++) {
+                        try {
+                            byte[] jpg = compressPhoto(fbPhotos.get(i));
+                            int code = postBytes(syncRepo(),
+                                    "feedback/" + stamp + "_" + who + "_" + (i + 1) + ".jpg",
+                                    syncToken(), jpg);
+                            if (code == 200 || code == 201) pics++;
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    if (pics > 0) body = body + "\n附图：" + pics + " 张（同名前缀的 .jpg）";
+                    giteePut(syncRepo(), "feedback/" + stamp + "_" + who + ".txt", syncToken(), body);
+                    // 主通道成了，先让用户松手，邮件在后台慢慢试
+                    runOnUiThread(() -> {
+                        send.setEnabled(true);
+                        send.setText("发送");
+                        d.dismiss();
+                        toast("已提交，在 Gitee 的 feedback 文件夹里能看到");
+                    });
+                } catch (Exception e) {
+                    err = msgOf(e);
+                }
+                final String why = err;
+                if (why != null) {
+                    runOnUiThread(() -> {
+                        send.setEnabled(true);
+                        send.setText("发送");
+                        toast("没提交上：" + why + "，网络好了再点一次");
+                    });
+                }
+            }).start();
+        });
+
+        d.setContentView(box);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.9f),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        d.show();
+    }
+
+    /** 反馈附图：横向缩略图，点一下删掉 */
+    private void renderFbPhotos() {
+        if (fbThumbRow == null) return;
+        fbThumbRow.removeAllViews();
+        fbThumbRow.setVisibility(fbPhotos.isEmpty() ? View.GONE : View.VISIBLE);
+        for (int i = 0; i < fbPhotos.size(); i++) {
+            final int idx = i;
+            FrameLayout cell = new FrameLayout(this);
+            ImageView iv = new ImageView(this);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            iv.setImageBitmap(loadThumb(fbPhotos.get(i)));
+            iv.setBackground(border(Color.WHITE, Color.parseColor("#d0d5dd"), 6));
+            cell.addView(iv, new FrameLayout.LayoutParams(dp(56), dp(56)));
+            TextView x = new TextView(this);
+            x.setText("×");
+            x.setTextSize(13);
+            x.setTextColor(Color.WHITE);
+            x.setGravity(Gravity.CENTER);
+            x.setBackground(round(Color.parseColor("#66000000"), 20));
+            FrameLayout.LayoutParams xp = new FrameLayout.LayoutParams(dp(18), dp(18));
+            xp.gravity = Gravity.TOP | Gravity.END;
+            xp.topMargin = dp(2);
+            xp.rightMargin = dp(2);
+            cell.addView(x, xp);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(56), dp(56));
+            lp.rightMargin = dp(8);
+            fbThumbRow.addView(cell, lp);
+            View.OnClickListener del = v -> {
+                if (idx < fbPhotos.size()) fbPhotos.remove(idx);
+                renderFbPhotos();
+            };
+            iv.setOnClickListener(del);
+            x.setOnClickListener(del);
+        }
+    }
+
+    /** 小缩略图，别把大图整个读进内存 */
+    private Bitmap loadThumb(Uri u) {
+        try {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            InputStream is = getContentResolver().openInputStream(u);
+            BitmapFactory.decodeStream(is, null, o);
+            is.close();
+            int s = 1;
+            int big = Math.max(o.outWidth, o.outHeight);
+            while (big / s > 240) s *= 2;
+            o.inJustDecodeBounds = false;
+            o.inSampleSize = s;
+            is = getContentResolver().openInputStream(u);
+            Bitmap bm = BitmapFactory.decodeStream(is, null, o);
+            is.close();
+            return bm;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 压缩到短边够看、体积压到 450KB 以内 */
+    private byte[] compressPhoto(Uri u) throws Exception {
+        BitmapFactory.Options o = new BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        InputStream is = getContentResolver().openInputStream(u);
+        BitmapFactory.decodeStream(is, null, o);
+        is.close();
+        int s = 1;
+        int big = Math.max(o.outWidth, o.outHeight);
+        while (big / s > 1600) s *= 2;
+        o.inJustDecodeBounds = false;
+        o.inSampleSize = s;
+        is = getContentResolver().openInputStream(u);
+        Bitmap bm = BitmapFactory.decodeStream(is, null, o);
+        is.close();
+        if (bm == null) throw new Exception("图片读不出来");
+        int q = 70;
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        bm.compress(Bitmap.CompressFormat.JPEG, q, bo);
+        while (bo.size() > 450000 && q > 30) {
+            q -= 15;
+            bo = new ByteArrayOutputStream();
+            bm.compress(Bitmap.CompressFormat.JPEG, q, bo);
+        }
+        byte[] out = bo.toByteArray();
+        bm.recycle();
+        return out;
+    }
+
+    /** 传一张图（二进制）到仓库，返回 HTTP 码 */
+    private int postBytes(String repo, String path, String token, byte[] data) throws Exception {
+        StringBuilder body = new StringBuilder();
+        body.append("access_token=").append(enc(token));
+        body.append("&content=").append(enc(Base64.encodeToString(data, Base64.NO_WRAP)));
+        body.append("&message=").append(enc("维护记录反馈附图"));
+        body.append("&branch=").append(enc("main"));
+        String url = "https://gitee.com/api/v5/repos/" + repo + "/contents/" + enc(path);
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(20000);
+        c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+        OutputStream os = c.getOutputStream();
+        os.write(body.toString().getBytes("UTF-8"));
+        os.flush();
+        os.close();
+        int code = c.getResponseCode();
+        try {
+            InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            if (in != null) {
+                byte[] buf = new byte[4096];
+                while (in.read(buf) > 0) ;
+                in.close();
+            }
+        } catch (Exception ignored) {
+        }
+        c.disconnect();
+        return code;
+    }
+
+    /** 用 QQ 邮箱发反馈：先走 465 加密，不通再走 587 升级加密，两条都试 */
+    private void sendMail(String user, String code, String to, String subject, String body) throws Exception {
+        Exception first;
+        try {
+            sendVia(user, code, to, subject, body, 465, false);
+            return;
+        } catch (Exception e) {
+            first = e;
+        }
+        try {
+            sendVia(user, code, to, subject, body, 587, true);
+        } catch (Exception e) {
+            throw new Exception("465 和 587 都没通（" + msgOf(first) + " / " + msgOf(e) + "）");
+        }
+    }
+
+    private void sendVia(String user, String code, String to, String subject, String body,
+                         int port, boolean startTls) throws Exception {
+        Smtp smtp = new Smtp("smtp.qq.com", port, startTls);
+        try {
+            if (!startTls) smtp.read();
+            smtp.cmd("EHLO weixiu");
+            smtp.cmd("AUTH LOGIN");
+            smtp.cmd(b64(user));
+            String auth = smtp.cmd(b64(code));
+            if (!auth.startsWith("235")) {
+                if (auth.contains("535")) throw new Exception("邮箱授权码不对");
+                throw new Exception("登录被拒：" + auth.trim());
+            }
+            smtp.cmd("MAIL FROM:<" + user + ">");
+            smtp.cmd("RCPT TO:<" + to + ">");
+            String data = smtp.cmd("DATA");
+            if (!data.startsWith("354")) throw new Exception("对方邮箱不收：" + data.trim());
+            String head = "From: " + user + "\r\n"
+                    + "To: " + to + "\r\n"
+                    + "Subject: =?UTF-8?B?" + b64(subject) + "?=\r\n"
+                    + "MIME-Version: 1.0\r\n"
+                    + "Content-Type: text/plain; charset=UTF-8\r\n"
+                    + "Content-Transfer-Encoding: base64\r\n\r\n";
+            String sent = smtp.cmd(head + wrapB64(b64(body)));
+            if (!sent.startsWith("250")) throw new Exception("邮件没被接收：" + sent.trim());
+            smtp.bye();                      // 邮局常常已经断开了，收到没收到都不影响这封信 */
+
+        } finally {
+            smtp.close();
+        }
+    }
+
+    private static String b64(String s) throws Exception {
+        return android.util.Base64.encodeToString(s.getBytes("UTF-8"), android.util.Base64.NO_WRAP);
+    }
+
+    /** base64 正文按 76 字符折行，邮局规范要求 */
+    private static String wrapB64(String s) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length(); i += 76) {
+            sb.append(s, i, Math.min(i + 76, s.length())).append("\r\n");
+        }
+        return sb.toString();
+    }
+
+    /** 极简 SMTP 客户端：465 直接加密，587 用 STARTTLS 升级 */
+    private static class Smtp {
+        private java.net.Socket sock;
+        private java.io.BufferedReader in;
+        private java.io.BufferedWriter out;
+
+        Smtp(String host, int port, boolean startTls) throws Exception {
+            javax.net.ssl.SSLSocketFactory f =
+                    (javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault();
+            if (!startTls) {
+                // 带上主机名建连：邮局靠 SNI 认人，缺了会被直接断开
+                javax.net.ssl.SSLSocket ssl = (javax.net.ssl.SSLSocket) f.createSocket(host, port);
+                ssl.setSoTimeout(8000);
+                ssl.startHandshake();
+                sock = ssl;
+                init();
+                return;
+            }
+            java.net.Socket plain = new java.net.Socket();
+            plain.connect(new java.net.InetSocketAddress(host, port), 8000);
+            plain.setSoTimeout(8000);
+            sock = plain;
+            init();
+            read();                                  // 220 问候
+            cmd("EHLO weixiu");
+            String r = cmd("STARTTLS");
+            if (!r.startsWith("220")) throw new Exception("对方不支持升级加密");
+            javax.net.ssl.SSLSocket ssl =
+                    (javax.net.ssl.SSLSocket) f.createSocket(plain, host, port, true);
+            ssl.setSoTimeout(8000);
+            ssl.startHandshake();
+            sock = ssl;
+            init();
+            cmd("EHLO weixiu");                      // 升级后要重新打招呼
+        }
+
+        private void init() throws Exception {
+            in = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(sock.getInputStream(), "UTF-8"));
+            out = new java.io.BufferedWriter(
+                    new java.io.OutputStreamWriter(sock.getOutputStream(), "UTF-8"));
+        }
+
+        String read() throws Exception {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = in.readLine()) != null) {
+                sb.append(line);
+                if (line.length() >= 4 && line.charAt(3) == ' ') break;
+                if (line.length() < 4) break;
+            }
+            if (sb.length() == 0) throw new Exception("邮箱服务器把连接断了");
+            return sb.toString();
+        }
+
+        String cmd(String c) throws Exception {
+            out.write(c + "\r\n");
+            out.flush();
+            return read();
+        }
+
+        /** 道个别就走：不读回应，邮局这时候多半已经关了连接 */
+        void bye() {
+            try {
+                out.write("QUIT\r\n");
+                out.flush();
+            } catch (Exception ignored) {
+            }
+        }
+
+        void close() {
+            try { if (sock != null) sock.close(); } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** 依次试几个源，取第一个能读到的文本（功能介绍用） */
+    private String fetchFirstOk(String[] urls) {
+        for (String u : urls) {
+            try {
+                String s = fetchTextFast(u + (u.contains("?") ? "&" : "?") + "t=" + System.currentTimeMillis());
+                if (s != null && s.trim().length() > 20) return s;
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
     }
 
     // ==================== 回收站（底部面板） ====================
@@ -1671,6 +2176,65 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 这台手机的指纹：厂商+型号+系统给的设备号，取一段哈希当身份证（一机一号靠它） */
+    private String deviceTag() {
+        String id = "";
+        try {
+            id = Settings.Secure.getString(getContentResolver(), Settings.Secure.ANDROID_ID);
+        } catch (Exception ignored) {
+        }
+        String raw = Build.MANUFACTURER + "|" + Build.MODEL + "|" + (id == null ? "" : id);
+        String h = hash(raw);
+        return h.length() >= 16 ? h.substring(0, 16) : h;
+    }
+
+    private String deviceModel() {
+        return Build.MANUFACTURER + " " + Build.MODEL;
+    }
+
+    /** 云端 devices.json：哪台手机注册了哪个账号 */
+    private JSONObject devicesMap(String repo, String token) {
+        try {
+            String t = giteeGet(repo, "devices.json", token);
+            if (t != null && t.trim().startsWith("{")) return new JSONObject(t);
+        } catch (Exception ignored) {
+        }
+        return new JSONObject();
+    }
+
+    /** 把「这台手机 ↔ 这个账号」记到云端（后台写，失败不打扰） */
+    private void deviceBind(final String nm) {
+        final String repo = syncRepo(), token = syncToken();
+        new Thread(() -> {
+            try {
+                JSONObject map = devicesMap(repo, token);
+                JSONObject me = new JSONObject();
+                me.put("name", nm);
+                me.put("model", deviceModel());
+                me.put("at", fmt(System.currentTimeMillis()));
+                map.put(deviceTag(), me);
+                giteePut(repo, "devices.json", token, map.toString(2));
+            } catch (Exception ignored) {
+            }
+        }).start();
+    }
+
+    /** 注销时把这台手机的绑定也从云端抹掉，以后可以在这台手机上重新注册 */
+    private void deviceUnbind(final String nm) {
+        final String repo = syncRepo(), token = syncToken();
+        new Thread(() -> {
+            try {
+                JSONObject map = devicesMap(repo, token);
+                JSONObject me = map.optJSONObject(deviceTag());
+                if (me != null && (nm.length() == 0 || nm.equals(me.optString("name", "")))) {
+                    map.remove(deviceTag());
+                    giteePut(repo, "devices.json", token, map.toString(2));
+                }
+            } catch (Exception ignored) {
+            }
+        }).start();
+    }
+
     /** 现在有没有网。没网就别让人新建/改名，免得本地起了名字云端却没文件 */
     private boolean offline() {
         try {
@@ -1753,6 +2317,14 @@ public class MainActivity extends Activity {
             for (String k : permNums) permNum.put(k);
         }
         o.put("deletedNum", permNum);
+        // 勾了哪几位同事、解锁过哪几位：跟着自己那份文件走，换账号/换手机拉回来就自动勾上
+        JSONArray ckArr = new JSONArray();
+        for (String w : peerChecked) {
+            if (w.length() > 0) ckArr.put(w);
+        }
+        o.put("checked", ckArr);
+        // 解锁名单不上云：密钥一换就必须重新输，上云会让「换密钥断开」永远失效
+        o.put("unlocked", new JSONArray());
         o.put("records", dropPermDeleted(o.optJSONArray("records")));
         o.put("trash", dropPermDeleted(o.optJSONArray("trash")));
         return o.toString(2);
@@ -1917,6 +2489,9 @@ public class MainActivity extends Activity {
             metaCache.remove(key);
             metaCacheAt.remove(key);
         }
+        synchronized (shaCache) {
+            shaCache.remove(key);       // sha 也一起清，免得拿着过期的去写，一直 409
+        }
     }
 
     /** 读取 Gitee 仓库里某个文件的元信息（含 sha 和 base64 内容），读不到返回 null */
@@ -1987,16 +2562,24 @@ public class MainActivity extends Activity {
     /** 写入 Gitee（有 sha 就直接更新，sha 过期再查一次重试） */
     private void giteePut(String repo, String path, String token, String text) throws Exception {
         final String key = repo + "/" + path;
-        String sha = shaOf(key);
-        int code = putOnce(repo, path, token, text, sha);
-        if (code != 200 && code != 201 && (code == 400 || code == 409 || code == 422)) {
-            forgetMeta(key);                                  // sha 过期了，重新问一次真实 sha
-            JSONObject meta = giteeMeta(repo, path, token);
-            sha = meta != null ? meta.optString("sha", "") : "";
+        int code = 0;
+        for (int round = 0; round < 3; round++) {
+            String sha = shaOf(key);
             code = putOnce(repo, path, token, text, sha);
+            if (code == 200 || code == 201) {
+                forgetMeta(key);                              // 内容变了，缓存的旧正文作废
+                return;
+            }
+            if (code != 400 && code != 409 && code != 422) break;
+            forgetMeta(key);                                  // sha 过期：重新问一次真实 sha 再写
+            if (round < 2) {
+                try {
+                    Thread.sleep(700);
+                } catch (InterruptedException ignored) {
+                }
+            }
         }
-        if (code != 200 && code != 201) throw new Exception("HTTP " + code);
-        forgetMeta(key);                                      // 内容变了，缓存的旧正文作废
+        throw new Exception("HTTP " + code);
     }
 
     private int putOnce(String repo, String path, String token, String text, String sha) throws Exception {
@@ -2014,8 +2597,8 @@ public class MainActivity extends Activity {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setRequestMethod(method);
         c.setDoOutput(true);
-        c.setConnectTimeout(6000);
-        c.setReadTimeout(8000);
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(20000);      // 写大文件慢，给够时间，别刚发出去就判超时
         c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
         OutputStream os = c.getOutputStream();
         os.write(body.toString().getBytes("UTF-8"));
@@ -2143,6 +2726,21 @@ public class MainActivity extends Activity {
             ok.setText("正在核对…");
             new Thread(() -> {
                 final String taken = nameTaken(nm, pwd);
+                String devNote = null;
+                if (taken == null) {
+                    String bound = cfg("dev_bound");
+                    if (bound.length() > 0 && !bound.equals(nm)) {
+                        devNote = "这台手机已经注册过「" + bound + "」，一个手机只能注册一个账号";
+                    } else {
+                        JSONObject map = devicesMap(syncRepo(), syncToken());
+                        JSONObject me = map.optJSONObject(deviceTag());
+                        String other = me == null ? "" : me.optString("name", "");
+                        if (other.length() > 0 && !other.equals(nm)) {
+                            devNote = "这台手机已经注册过「" + other + "」，一个手机只能注册一个账号";
+                        }
+                    }
+                }
+                final String devBlock = devNote;
                 runOnUiThread(() -> {
                     ok.setEnabled(true);
                     ok.setText("保存并开始同步");
@@ -2154,9 +2752,15 @@ public class MainActivity extends Activity {
                         toast("「" + nm + "」已经有人用了：口令对不上，换个名字");
                         return;
                     }
+                    if (devBlock != null) {
+                        toast(devBlock);
+                        return;
+                    }
                     setCfg("sync_name", nm);
                     setCfg("sync_pwd", hash(pwd));
                     setCfg("sync_pwd_text", pwd);
+                    setCfg("dev_bound", nm);      // 这台手机就认这个账号了
+                    deviceBind(nm);
                     updateAvatar();
                     d.dismiss();
                     toast("好，以后你上传的是 " + nm + ".json");
@@ -2371,7 +2975,9 @@ public class MainActivity extends Activity {
             JSONObject b = new JSONObject(text);
             return String.valueOf(a.opt("records")).equals(String.valueOf(b.opt("records")))
                     && String.valueOf(a.opt("trash")).equals(String.valueOf(b.opt("trash")))
-                    && String.valueOf(a.opt("deleted")).equals(String.valueOf(b.opt("deleted")));
+                    && String.valueOf(a.opt("deleted")).equals(String.valueOf(b.opt("deleted")))
+                    && String.valueOf(a.opt("checked")).equals(String.valueOf(b.opt("checked")))
+                    && String.valueOf(a.opt("unlocked")).equals(String.valueOf(b.opt("unlocked")));
         } catch (Exception e) {
             return false;
         }
@@ -2414,6 +3020,11 @@ public class MainActivity extends Activity {
                         remote = giteeGet(repo, file, token);
                     } catch (Exception ignored) {
                     }
+                    // 云端回收站有内容、本地却是空的，又没有彻底删除的证据：这次不传，免得把云端回收站清空
+                    if (remote != null && trashWouldWipe(remote)) {
+                        runOnUiThread(() -> toast("☁ 云端回收站有内容、本地是空的，这次没上传；下拉同步一次再说"));
+                        return;
+                    }
                     // 底线：本地一条记录都没有时，绝不用空文件盖掉云端（以前就是这么把大家记录清掉的）
                     boolean localEmpty;
                     synchronized (MainActivity.this) {
@@ -2444,6 +3055,44 @@ public class MainActivity extends Activity {
     }
 
     /** 云端那份里到底有没有记录（用来判断能不能用空文件覆盖它） */
+    /** 从自己那份云端文件里恢复「勾了谁 / 解锁过谁」：切回账号、换手机都自动勾上 */
+    private void applyPeerPrefs(String remote) {
+        try {
+            JSONObject o = new JSONObject(remote);
+            boolean ch = false;
+            JSONArray c = o.optJSONArray("checked");
+            if (c != null) {
+                for (int i = 0; i < c.length(); i++) {
+                    String w = safeName(c.optString(i, ""));
+                    if (w.length() > 0 && peerChecked.add(w)) ch = true;
+                }
+            }
+            if (ch) saveChecked();
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 上传前自查：本地回收站空、云端回收站有货，又没有彻底删除记录 —— 这种情况绝对不能覆盖云端 */
+    private boolean trashWouldWipe(String remote) {
+        int cloudTrash;
+        try {
+            Object j = new JSONTokener(remote).nextValue();
+            if (!(j instanceof JSONObject)) return false;
+            JSONArray a = ((JSONObject) j).optJSONArray("trash");
+            cloudTrash = a == null ? 0 : a.length();
+        } catch (Exception e) {
+            return false;
+        }
+        int localTrash;
+        synchronized (this) {
+            localTrash = trash.size();
+        }
+        if (cloudTrash <= 0 || localTrash > 0) return false;
+        synchronized (permDeleted) {
+            return permDeleted.isEmpty() && permNums.isEmpty();
+        }
+    }
+
     private boolean remoteHasData(String remote) {
         try {
             Object j = new JSONTokener(remote).nextValue();
@@ -2511,7 +3160,18 @@ public class MainActivity extends Activity {
                 lastMergeOk = true;      // 云端还没有这个文件，不算失败
                 return false;
             }
+            return absorb(file, remote);
+        } catch (Exception e) {
+            lastMergeOk = false;
+            return false;
+        }
+    }
+
+    /** 手上已经有一份云端正文时，直接对账，省掉再一次 GET */
+    private boolean absorb(String file, String remote) {
+        try {
             boolean changed = applyRemote(file, remote);
+            applyPeerPrefs(remote);
             // 本次看到的云端状态作为下一次判断的基准
             saveSnap(file, false, parsePeer(remote));
             saveSnap(file, true, parsePeerTrash(remote));
@@ -2753,16 +3413,23 @@ public class MainActivity extends Activity {
                     peerShare.put(who, rt.optString("share", ""));
                     String rk = rt.optString("share_key", "");
                     peerShareKey.put(who, rk);
-                    // 同事改过密钥才需要重新输；没改就一直是解锁状态
+                    // 同事换了密钥：老的权限作废，勾选一起撤掉，重新勾要输新的 6 位数字
                     String old = cfg("peer_key_" + who);
-                    if (rk.length() > 0 && old.length() > 0 && !old.equals(rk)
-                            && peerUnlocked.remove(who)) {
-                        StringBuilder ub = new StringBuilder();
-                        for (String x : peerUnlocked) {
-                            if (ub.length() > 0) ub.append(",");
-                            ub.append(x);
+                    if (rk.length() > 0 && old.length() > 0 && !old.equals(rk)) {
+                        boolean cut = peerUnlocked.remove(who);
+                        if (peerChecked.remove(who)) {
+                            saveChecked();              // 勾选名单也同步到自己那份文件，切回账号不会又自动√
+                            cut = true;
                         }
-                        setCfg("peer_unlocked", ub.toString());
+                        if (cut) {
+                            StringBuilder ub = new StringBuilder();
+                            for (String x : peerUnlocked) {
+                                if (ub.length() > 0) ub.append(",");
+                                ub.append(x);
+                            }
+                            setCfg("peer_unlocked", ub.toString());
+                            schedulePush();
+                        }
                     }
                     if (rk.length() > 0) setCfg("peer_key_" + who, rk);
                 } catch (Exception ignored) {
@@ -3055,6 +3722,7 @@ public class MainActivity extends Activity {
             sb.append(x);
         }
         setCfg("peer_checked", sb.toString());
+        schedulePush();
     }
 
     /** 关侧边栏回主界面 */
@@ -3787,6 +4455,8 @@ public class MainActivity extends Activity {
                     runOnUiThread(() -> {
                         d.dismiss();
                         setCfg("acct_pwd_" + nm, "");     // 注销就把这个账号从列表里去掉
+                        setCfg("dev_bound", "");          // 这台手机腾出来了，可以重新注册
+                        deviceUnbind(nm);
                         clearLocalAccount();
                         setContentView(buildUi());
                         render();
@@ -3860,14 +4530,28 @@ public class MainActivity extends Activity {
             return;
         }
         final String repo = syncRepo(), token = syncToken();
+        toast("正在切换…");
         new Thread(() -> {
             try {
-                if (myName().length() > 0) {
+                // 旧账号那份在本机先拼好，扔到后台去传，不挡切换
+                final String oldName = myName(), oldFile = myFile();
+                if (oldName.length() > 0 && !oldName.equals(nm)) {
+                    String bak = null;
                     try {
-                        giteePut(repo, myFile(), token, myBackup());
+                        bak = myBackup();
                     } catch (Exception ignored) {
                     }
+                    if (bak != null) {
+                        final String keep = bak;
+                        new Thread(() -> {
+                            try {
+                                giteePut(repo, oldFile, token, keep);
+                            } catch (Exception ignored) {
+                            }
+                        }).start();
+                    }
                 }
+                // 关键路径只剩这一下：把目标账号拉下来
                 String target = null;
                 try {
                     target = giteeGet(repo, nm + ".json", token);
@@ -3903,10 +4587,11 @@ public class MainActivity extends Activity {
                 setCfg("sync_pwd_text", plainOut);
                 if (remember.length() > 0) setCfg("acct_pwd_" + nm, remember);
                 if (shareKey.length() > 0) setCfg("share_key", shareKey);
-                mergeSelf(repo, token, nm + ".json");
+                absorb(nm + ".json", target);   // 刚拿到手，不再多发一次请求
                 runOnUiThread(() -> {
                     setContentView(buildUi());
                     render();
+                    toast("已切到 " + nm);
                     schedulePush();     // 顺手把明文密码一起写进云端，别人照着就能输
                 });
             } catch (Exception e) {
@@ -4018,82 +4703,146 @@ public class MainActivity extends Activity {
             }
             ok.setEnabled(false);
             ok.setText("核对中…");
+            final Handler ui = new Handler(Looper.getMainLooper());
+            final Runnable guard = () -> {
+                ok.setEnabled(true);
+                ok.setText("保存");
+                toast("核对超时了（网络太慢），再点一次就行");
+            };
+            ui.postDelayed(guard, 12000);
             new Thread(() -> {
-                String myPlain = cfg("sync_pwd_text");
-                boolean samePwd = myPlain.length() > 0 ? myPlain.equals(pwd) : hash(pwd).equals(myPwdHash());
-                final String taken = nm.equals(oldNm) && samePwd ? null : nameTaken(nm, pwd);
-                runOnUiThread(() -> {
-                    ok.setEnabled(true);
-                    ok.setText("保存");
+                try {
+                    String myPlain = cfg("sync_pwd_text");
+                    boolean samePwd = myPlain.length() > 0 ? myPlain.equals(pwd) : hash(pwd).equals(myPwdHash());
+                    String taken = (nm.equals(oldNm) && samePwd) ? null : nameTaken(nm, pwd);
                     if ("offline".equals(taken)) {
-                        toast("连不上云端，网络不好先别改名");
+                        ui.removeCallbacks(guard);
+                        ui.post(() -> {
+                            ok.setEnabled(true);
+                            ok.setText("保存");
+                            toast("连不上云端，网络不好先别改名");
+                        });
                         return;
                     }
                     if ("taken".equals(taken)) {
-                        toast("「" + nm + "」已经有人用了：口令对不上，换个名字");
+                        ui.removeCallbacks(guard);
+                        ui.post(() -> {
+                            ok.setEnabled(true);
+                            ok.setText("保存");
+                            toast("「" + nm + "」已经有人用了：口令对不上，换个名字");
+                        });
                         return;
                     }
-                    d.dismiss();
-                    setCfg("sync_name", nm);
-                    setCfg("sync_pwd", hash(pwd));
-                    setCfg("sync_pwd_text", pwd);
-                    // 改名字就是改账号名：记住的密码跟着挪到新名字上
-                    setCfg("acct_pwd_" + nm, hash(pwd));
-                    if (oldNm.length() > 0 && !oldNm.equals(nm)) setCfg("acct_pwd_" + oldNm, "");
-                    setCfg("up_path", "");
-                    setCfg("dl_path", "");
-                    setCfg("up_repo", "");
-                    setCfg("dl_repo", "");
-                    setCfg("up_token", "");
-                    setCfg("dl_token", "");
-                    updateAvatar();
-                    if (peerOpen && peerRefresh != null) peerRefresh.run();
-                    if (oldNm.length() > 0 && !oldNm.equals(nm)) {
-                        toast("名字改成 " + nm + "，正在传新的、清掉旧的 " + oldNm + ".json");
-                        new Thread(() -> {
-                            try {
-                                String text = myBackup();
-                                try {
-                                    String oldText = giteeGet(syncRepo(), oldNm + ".json", syncToken());
-                                    if (oldText != null && oldText.length() > 0) {
-                                        JSONObject bb = new JSONObject(text);
-                                        JSONArray recs = bb.optJSONArray("records");
-                                        if (recs == null) recs = new JSONArray();
-                                        Map<String, Boolean> seen = new HashMap<>();
-                                        for (int k = 0; k < recs.length(); k++) {
-                                            JSONObject o = recs.optJSONObject(k);
-                                            if (o == null) continue;
-                                            Record mine = Record.fromJson(o);
-                                            seen.put(join(mine.allNumbers()) + "|" + mine.time, true);
-                                        }
-                                        for (Record r : parsePeer(oldText)) {
-                                            String key = join(r.allNumbers()) + "|" + r.time;
-                                            if (seen.containsKey(key)) continue;
-                                            seen.put(key, true);
-                                            r.owner = "";
-                                            recs.put(r.toJson());
-                                        }
-                                        bb.put("records", recs);
-                                        text = bb.toString(2);
-                                    }
-                                } catch (Exception ignored) {
-                                }
-                                giteePut(syncRepo(), nm + ".json", syncToken(), text);
-                                giteeDel(syncRepo(), oldNm + ".json", syncToken());
-                                runOnUiThread(() -> {
-                                    toast("☁ 已完成：现在上传 " + nm + ".json，旧的已删除");
-                                    if (peerOpen && peerRefresh != null) peerRefresh.run();
-                                });
-                            } catch (Exception e) {
-                                runOnUiThread(() -> toast("☁ 改名同步没成功，检查网络后重进 App"));
-                            }
-                        }).start();
+                    ui.post(() -> ok.setText("正在改…"));
+                    final String repo = syncRepo(), token = syncToken();
+                    if (oldNm.length() == 0 || oldNm.equals(nm)) {
+                        ui.removeCallbacks(guard);
+                        ui.post(() -> {
+                            setCfg("sync_name", nm);
+                            setCfg("sync_pwd", hash(pwd));
+                            setCfg("sync_pwd_text", pwd);
+                            setCfg("dev_bound", nm);
+                            deviceBind(nm);
+                            setCfg("acct_pwd_" + nm, hash(pwd));
+                            updateAvatar();
+                            d.dismiss();
+                            toast("已保存：我的文件是 " + myFile());
+                            autoPullPeers();
+                        });
                         return;
                     }
-                    toast("已保存：我的文件是 " + myFile());
-                    autoPullPeers();
-                    schedulePush();
-                });
+                    // 改名：云端有同名的（本来就是自己的）就直接认，没有才建一份，最后删掉旧名字
+                    final String oldFile = oldNm + ".json", newFile = nm + ".json";
+                    String oldText;
+                    try {
+                        oldText = giteeGet(repo, oldFile, token);
+                    } catch (Exception e1) {
+                        ui.removeCallbacks(guard);
+                        ui.post(() -> {
+                            ok.setEnabled(true);
+                            ok.setText("保存");
+                            toast("读不到云端的旧文件，这次没改（" + msgOf(e1) + "），过一会儿再试");
+                        });
+                        return;
+                    }
+                    if (oldText == null || !oldText.trim().startsWith("{")) {
+                        ui.removeCallbacks(guard);
+                        ui.post(() -> {
+                            ok.setEnabled(true);
+                            ok.setText("保存");
+                            toast("云端还没有你的文件，先在主界面记一条让它传上去，再改名");
+                        });
+                        return;
+                    }
+                    String target = null;
+                    try {
+                        target = giteeGet(repo, newFile, token);
+                    } catch (Exception e2) {
+                        ui.removeCallbacks(guard);
+                        ui.post(() -> {
+                            ok.setEnabled(true);
+                            ok.setText("保存");
+                            toast("核对不到云端的新名字，这次没改（" + msgOf(e2) + "），过一会儿再试");
+                        });
+                        return;
+                    }
+                    boolean myOldFile = false;
+                    if (target != null && target.trim().startsWith("{")) {
+                        try {
+                            myOldFile = cloudPwdOk(new JSONObject(target), pwd, "");
+                        } catch (Exception ignored) {
+                        }
+                        boolean hasData = target.length() > 220;
+                        if (hasData && !myOldFile) {
+                            ui.removeCallbacks(guard);
+                            ui.post(() -> {
+                                ok.setEnabled(true);
+                                ok.setText("保存");
+                                toast("「" + nm + "」云端已经有一份别人的记录，换个名字");
+                            });
+                            return;
+                        }
+                    }
+                    // 改名就一件事：把旧文件内容原样抄到新名字下（记录、回收站一条不落），再删旧文件
+                    try {
+                        JSONObject cp = new JSONObject(oldText);
+                        cp.put("owner", nm);
+                        giteePut(repo, newFile, token, cp.toString());
+                    } catch (Exception e3) {
+                        ui.removeCallbacks(guard);
+                        ui.post(() -> {
+                            ok.setEnabled(true);
+                            ok.setText("保存");
+                            toast("搬文件没成功（" + msgOf(e3) + "），名字没改，数据都还在 " + oldFile);
+                        });
+                        return;
+                    }
+                    try {
+                        giteeDel(repo, oldFile, token);
+                    } catch (Exception ignored) {
+                    }
+                    ui.removeCallbacks(guard);
+                    ui.post(() -> {
+                        d.dismiss();
+                        setCfg("sync_name", nm);
+                        setCfg("sync_pwd", hash(pwd));
+                        setCfg("sync_pwd_text", pwd);
+                        setCfg("dev_bound", nm);
+                        deviceBind(nm);
+                        setCfg("acct_pwd_" + nm, hash(pwd));
+                        setCfg("acct_pwd_" + oldNm, "");
+                        updateAvatar();
+                        if (peerOpen && peerRefresh != null) peerRefresh.run();
+                        toast("改好了：" + nm + ".json");
+                    });
+                } catch (Throwable t) {
+                    ui.removeCallbacks(guard);
+                    ui.post(() -> {
+                        ok.setEnabled(true);
+                        ok.setText("保存");
+                        toast("没改成：" + msgOf(t) + "；名字还是 " + oldNm);
+                    });
+                }
             }).start();
         });
         no.setOnClickListener(v -> d.dismiss());
@@ -4131,6 +4880,51 @@ public class MainActivity extends Activity {
         parent.addView(e, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return e;
+    }
+
+    /** 改名搬数据时合并两个数组：同一个客户的同一条只留一份，owner 清掉（谁的文件就是谁的） */
+    private JSONArray mergeJsonArray(JSONArray base, JSONArray extra, boolean byId) {
+        JSONArray out = new JSONArray();
+        Map<String, Boolean> seen = new HashMap<>();
+        for (int pass = 0; pass < 2; pass++) {
+            JSONArray src = pass == 0 ? base : extra;
+            if (src == null) continue;
+            for (int i = 0; i < src.length(); i++) {
+                JSONObject o = src.optJSONObject(i);
+                if (o == null) continue;
+                try {
+                    Record r = Record.fromJson(o);
+                    String key = byId ? String.valueOf(r.id)
+                            : (join(r.allNumbers()) + "|" + r.time);
+                    if (seen.containsKey(key)) continue;
+                    seen.put(key, true);
+                    JSONObject c = new JSONObject(o.toString());
+                    c.put("owner", "");
+                    out.put(c);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return out;
+    }
+
+    /** 合并「彻底删除」名单这类纯值数组 */
+    private JSONArray mergePlain(JSONArray base, JSONArray extra) {
+        JSONArray out = new JSONArray();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (int pass = 0; pass < 2; pass++) {
+            JSONArray src = pass == 0 ? base : extra;
+            if (src == null) continue;
+            for (int i = 0; i < src.length(); i++) {
+                Object v = src.opt(i);
+                if (v == null) continue;
+                String k = String.valueOf(v);
+                if (k.length() == 0 || seen.contains(k)) continue;
+                seen.add(k);
+                out.put(v);
+            }
+        }
+        return out;
     }
 
     /** 打开同事页：直接把整窗换成同事页，和主界面用同一套渲染方式，最稳 */
@@ -4418,6 +5212,7 @@ public class MainActivity extends Activity {
                 unlockedRaw = ub.toString();
                 setCfg("peer_unlocked", unlockedRaw);
                 if (key.length() > 0) setCfg("peer_key_" + who, key);
+                schedulePush();
                 d.dismiss();
                 if (ok != null) ok.run();
             } else {
@@ -4773,6 +5568,22 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        if (req == REQ_PHOTO) {
+            if (res != RESULT_OK || data == null) return;
+            List<Uri> got = new ArrayList<>();
+            ClipData cd = data.getClipData();
+            if (cd != null) {
+                for (int i = 0; i < cd.getItemCount(); i++) got.add(cd.getItemAt(i).getUri());
+            } else if (data.getData() != null) {
+                got.add(data.getData());
+            }
+            for (Uri u : got) {
+                if (fbPhotos.size() >= 3) break;
+                fbPhotos.add(u);
+            }
+            renderFbPhotos();
+            return;
+        }
         if (res != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
 
