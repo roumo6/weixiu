@@ -1,6 +1,6 @@
 {
-  "versionCode": 57,
-  "versionName": "2.1.54",
+  "versionCode": 58,
+  "versionName": "2.1.55",
   "apkUrl": "https://github.com/roumo6/weixiu/releases/latest/download/app-debug.apk",
   "updateLog": "同事页加上搜索框和按时间/按地址排序，去掉顶部导入图标。"
 }
