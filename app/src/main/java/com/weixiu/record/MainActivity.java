@@ -80,7 +80,7 @@ import java.util.concurrent.TimeUnit;
 public class MainActivity extends Activity {
 
     private static final int REQ_EXPORT = 200, REQ_IMPORT = 201;
-    private static final int PAGE_SIZE = 9;
+    private static final int PAGE_SIZE = 10;
     /** 内置的共用仓库和 Token：四个伙计都不用填，装上就能用 */
     private static final String DEFAULT_REPO = "rou-mo/weixiu-sync";
     private static final String DEFAULT_TOKEN = "c6165ae2db344a415a735102a4801bcd";
@@ -200,27 +200,37 @@ public class MainActivity extends Activity {
         stopAutoSync();     // 退到后台就别再轮询，省电省流量
     }
 
-    // ==================== 自动同步（前台每 15 秒对一次）====================
-    private static final long AUTO_SYNC_MS = 15000;
+    // ==================== 自动同步（前台一分钟对一次，失败就往后拖）====================
+    private static final long AUTO_SYNC_MS = 60000;
+    private static final long AUTO_SYNC_MAX = 480000;
+    private long autoGap = AUTO_SYNC_MS;
     private final Handler autoHandler = new Handler(Looper.getMainLooper());
     private final Runnable autoSyncTask = new Runnable() {
         public void run() {
-            autoHandler.postDelayed(this, AUTO_SYNC_MS);
+            autoHandler.postDelayed(this, autoGap);
             if (!hasSyncCfg() || myFile().length() == 0) return;
             if (syncing || pulling) return;
             new Thread(() -> {
                 if (syncing) return;
                 syncing = true;
+                boolean ok = false;
                 try {
-                    if (mergeSelf(syncRepo(), syncToken(), myFile())) {
+                    ok = mergeSelf(syncRepo(), syncToken(), myFile());
+                    if (ok) {
                         runOnUiThread(() -> {
                             render();
-                            if (peerOpen) setContentView(peerListPage());
+                            if (peerOpen && peerRefresh != null) peerRefresh.run();
                         });
                     }
                 } catch (Exception ignored) {
                 } finally {
                     syncing = false;
+                }
+                // 云端连不上就别一直敲：间隔翻倍，最多 8 分钟；通了再退回一分钟
+                if (lastMergeOk) {
+                    autoGap = AUTO_SYNC_MS;
+                } else {
+                    autoGap = Math.min(autoGap * 2, AUTO_SYNC_MAX);
                 }
             }).start();
         }
@@ -982,7 +992,7 @@ public class MainActivity extends Activity {
         panel.setBackground(roundTop(Color.WHITE, 20));
         panel.setPadding(dp(12), dp(12), dp(12), dp(16));
 
-        // 标题行：回收站 + 搜索 + 排序 + 导出 + 导入 + 关闭
+        // 标题行：回收站 + 搜索 + 排序 + 关闭
         LinearLayout head = new LinearLayout(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
 
@@ -1016,18 +1026,6 @@ public class MainActivity extends Activity {
         sbp.leftMargin = dp(6);
         head.addView(sortBtn, sbp);
 
-        Button exp = miniBtn("📤");
-        exp.setOnClickListener(v -> exportBackup());
-        LinearLayout.LayoutParams ebp = new LinearLayout.LayoutParams(dp(30), dp(30));
-        ebp.leftMargin = dp(6);
-        head.addView(exp, ebp);
-
-        Button imp = miniBtn("📥");
-        imp.setOnClickListener(v -> importBackup());
-        LinearLayout.LayoutParams ibp = new LinearLayout.LayoutParams(dp(30), dp(30));
-        ibp.leftMargin = dp(6);
-        head.addView(imp, ibp);
-
         Button close = miniBtn("✕");
         close.setOnClickListener(v -> dialog.dismiss());
         LinearLayout.LayoutParams cbp = new LinearLayout.LayoutParams(dp(30), dp(30));
@@ -1041,9 +1039,9 @@ public class MainActivity extends Activity {
         ScrollView sv = new ScrollView(this);
         sv.addView(holder);
         panel.addView(sv, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(460)));
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));      // 撑满，面板拉到屏幕顶
 
-        // 不分页：一页直接看完
+        // 底部一行：共N条 + 第x/y页 + 上/下一页
         LinearLayout pageBar = new LinearLayout(this);
         pageBar.setGravity(Gravity.CENTER_VERTICAL);
         pageBar.setPadding(0, dp(8), 0, 0);
@@ -1052,6 +1050,14 @@ public class MainActivity extends Activity {
         pageInfo.setTextColor(SUB);
         pageBar.addView(pageInfo, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        Button prev = miniBtnText("上一页");
+        Button next = miniBtnText("下一页");
+        pageBar.addView(prev, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        nlp.leftMargin = dp(6);
+        pageBar.addView(next, nlp);
         panel.addView(pageBar);
 
         trashRefresh = new Runnable() {
@@ -1079,9 +1085,14 @@ public class MainActivity extends Activity {
                     });
                 }
 
-                int from = 0;
-                int to = filtered.size();
-                pageInfo.setText("共" + filtered.size() + "条");
+                int totalPage = Math.max(1, (filtered.size() + PAGE_SIZE - 1) / PAGE_SIZE);
+                if (trashPage > totalPage) trashPage = totalPage;
+                if (trashPage < 1) trashPage = 1;
+                int from = (trashPage - 1) * PAGE_SIZE;
+                int to = Math.min(from + PAGE_SIZE, filtered.size());
+                pageInfo.setText("共" + filtered.size() + "条 · 第" + trashPage + "/" + totalPage + "页");
+                prev.setEnabled(trashPage > 1);
+                next.setEnabled(trashPage < totalPage);
 
                 if (from >= filtered.size()) {
                     TextView e = new TextView(MainActivity.this);
@@ -1195,12 +1206,28 @@ public class MainActivity extends Activity {
             }
         });
 
+        prev.setOnClickListener(v -> {
+            if (trashPage > 1) {
+                trashPage--;
+                trashRefresh.run();
+                sv.scrollTo(0, 0);
+            }
+        });
+        next.setOnClickListener(v -> {
+            int total = Math.max(1, (trash.size() + PAGE_SIZE - 1) / PAGE_SIZE);
+            if (trashPage < total) {
+                trashPage++;
+                trashRefresh.run();
+                sv.scrollTo(0, 0);
+            }
+        });
+
         dialog.setContentView(panel);
         Window w = dialog.getWindow();
         if (w != null) {
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             w.setLayout(WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.WRAP_CONTENT);
+                    WindowManager.LayoutParams.MATCH_PARENT);
             w.setGravity(Gravity.BOTTOM);
             w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             w.setDimAmount(0.45f);
@@ -2234,7 +2261,7 @@ public class MainActivity extends Activity {
             // 关键路径到此结束，下拉马上收回去，手感就是「一松手就完」
             runOnUiThread(() -> {
                 render();
-                if (peerOpen) setContentView(peerListPage());
+                if (peerOpen && peerRefresh != null) peerRefresh.run();
                 finishPull();
                 toast(good ? "已同步" : "同步没成功，检查下网络再拉一次");
             });
@@ -2262,7 +2289,7 @@ public class MainActivity extends Activity {
                     }
                     pullEveryone(repo, token, file);
                     runOnUiThread(() -> {
-                        if (peerOpen) setContentView(peerListPage());
+                        if (peerOpen && peerRefresh != null) peerRefresh.run();
                     });
                 } catch (Exception ignored) {
                 } finally {
@@ -2607,7 +2634,7 @@ public class MainActivity extends Activity {
             try {
                 pullEveryone(repo, token, file);
                 runOnUiThread(() -> {
-                    if (peerOpen) setContentView(peerListPage());
+                    if (peerOpen && peerRefresh != null) peerRefresh.run();
                 });
             } catch (Exception ignored) {
             }
@@ -3569,6 +3596,21 @@ public class MainActivity extends Activity {
         title.setPadding(dp(4), dp(6), dp(4), dp(8));
         sheet.addView(title);
 
+        TextView quit = new TextView(this);
+        quit.setText("🚪 退出当前账号（本机清空，云端还在）");
+        quit.setTextSize(15);
+        quit.setTextColor(Color.parseColor("#475467"));
+        quit.setPadding(dp(10), dp(14), dp(10), dp(14));
+        quit.setBackground(round(Color.parseColor("#f8fafc"), 10));
+        LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        qlp.bottomMargin = dp(8);
+        sheet.addView(quit, qlp);
+        quit.setOnClickListener(v -> {
+            d.dismiss();
+            confirmQuit();
+        });
+
         TextView out = new TextView(this);
         out.setText("🚪 注销账号（直接删掉这个账号）");
         out.setTextSize(15);
@@ -3598,6 +3640,35 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT);
         }
         d.show();
+    }
+
+    /** 退出当前账号：本机清空、云端保留，回到登录界面 */
+    private void confirmQuit() {
+        final String nm = myName();
+        new AlertDialog.Builder(this)
+                .setTitle("退出当前账号")
+                .setMessage("退出「" + (nm.length() > 0 ? nm : "当前账号")
+                        + "」？本机记录会清空，云端有备份，下次输账号密码登录会重新拉回来。")
+                .setPositiveButton("退出", (d, w) -> doQuit())
+                .setNegativeButton("取消", null).show();
+    }
+
+    private void doQuit() {
+        final Dialog busy = showBusy("正在退出…");
+        new Thread(() -> {
+            try {
+                if (myName().length() > 0) giteePut(syncRepo(), myFile(), syncToken(), myBackup());
+            } catch (Exception ignored) {
+            }
+            runOnUiThread(() -> {
+                if (busy != null) busy.dismiss();
+                clearLocalAccount();
+                setContentView(buildUi());
+                render();
+                showNameDialog();
+                toast("已退出，云端有备份，下次登录会拉回来");
+            });
+        }).start();
     }
 
     /** 注销：直接把这个账号连云端文件一起删掉，回到起名界面 */
@@ -3771,7 +3842,7 @@ public class MainActivity extends Activity {
                     schedulePush();     // 顺手把明文密码一起写进云端，别人照着就能输
                 });
             } catch (Exception e) {
-                runOnUiThread(() -> toast("切换没成功，检查网络再试"));
+                runOnUiThread(() -> toast("云端暂时连不上，稍后再试一次（不是你的网络问题）"));
             }
         }).start();
     }
@@ -3788,7 +3859,14 @@ public class MainActivity extends Activity {
                 .remove("sync_name").remove("sync_pwd").remove("sync_pwd_text")
                 .remove("share_key").remove("share_pwd")
                 .remove("peer_checked").remove("peer_unlocked").remove("peer_filter")
+                .remove("perm_deleted").remove("perm_nums")
                 .apply();
+        synchronized (permDeleted) {
+            permDeleted.clear();
+        }
+        synchronized (permNums) {
+            permNums.clear();
+        }
         peerChecked.clear();
         peerUnlocked.clear();
         peerRecs.clear();
@@ -3901,7 +3979,7 @@ public class MainActivity extends Activity {
                     setCfg("up_token", "");
                     setCfg("dl_token", "");
                     updateAvatar();
-                    if (peerOpen) setContentView(peerListPage());
+                    if (peerOpen && peerRefresh != null) peerRefresh.run();
                     if (oldNm.length() > 0 && !oldNm.equals(nm)) {
                         toast("名字改成 " + nm + "，正在传新的、清掉旧的 " + oldNm + ".json");
                         new Thread(() -> {
@@ -3936,7 +4014,7 @@ public class MainActivity extends Activity {
                                 giteeDel(syncRepo(), oldNm + ".json", syncToken());
                                 runOnUiThread(() -> {
                                     toast("☁ 已完成：现在上传 " + nm + ".json，旧的已删除");
-                                    if (peerOpen) setContentView(peerListPage());
+                                    if (peerOpen && peerRefresh != null) peerRefresh.run();
                                 });
                             } catch (Exception e) {
                                 runOnUiThread(() -> toast("☁ 改名同步没成功，检查网络后重进 App"));
@@ -4003,7 +4081,7 @@ public class MainActivity extends Activity {
         sv.setFillViewport(true);
         final LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(12), dp(12), dp(12), dp(76));
+        col.setPadding(dp(12), dp(12), dp(12), dp(126));
         sv.addView(col, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(sv, new FrameLayout.LayoutParams(
@@ -4036,14 +4114,114 @@ public class MainActivity extends Activity {
         holder.setPadding(0, dp(10), 0, 0);
         col.addView(holder, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        fillPeerBody(holder);
 
-        // 右下角回收站：和主页那个一样
+        // 底部一条：共N条 · 第x/y页 + 上/下一页（只在回收站模式出现）
+        final LinearLayout pBar = new LinearLayout(this);
+        pBar.setGravity(Gravity.CENTER_VERTICAL);
+        pBar.setBackgroundColor(Color.WHITE);
+        pBar.setPadding(dp(12), dp(8), dp(72), dp(8));
+        final TextView pInfo = new TextView(this);
+        pInfo.setTextSize(12);
+        pInfo.setTextColor(SUB);
+        pBar.addView(pInfo, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        final Button pPrev = miniBtnText("上一页");
+        final Button pNext = miniBtnText("下一页");
+        pBar.addView(pPrev, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
+        LinearLayout.LayoutParams pnlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        pnlp.leftMargin = dp(6);
+        pBar.addView(pNext, pnlp);
+        pBar.setVisibility(View.GONE);
+        FrameLayout.LayoutParams pflp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pflp.gravity = Gravity.BOTTOM;
+        root.addView(pBar, pflp);
+
+        // 每页 10 条，翻页重铺
+        final int[] pPage = {1};
+        final java.util.List<Record> pool = new java.util.ArrayList<>();
+        final int[] shown = {0};
+        final int[] lastY = {0};
+        final Runnable[] more = new Runnable[1];
+        final Runnable[] load = new Runnable[1];
+
+        more[0] = () -> {
+            int n = Math.min(pool.size(), shown[0] + 30);
+            for (int i = shown[0]; i < n; i++) {
+                holder.addView(buildRow(pool.get(i), false, true, peerViewTrash));
+            }
+            shown[0] = n;
+        };
+
+        load[0] = () -> {
+            holder.removeAllViews();
+            pool.clear();
+            shown[0] = 0;
+            lastY[0] = 0;
+            List<String> people = new ArrayList<>(peerChecked);
+            if (peerViewTrash) {
+                List<Record> trs = new ArrayList<>();
+                for (String who : people) {
+                    if (peerTrashes.get(who) != null) trs.addAll(peerTrashes.get(who));
+                }
+                Collections.sort(trs, (a, b) -> Long.compare(b.delTime, a.delTime));
+                int total = trs.size();
+                int totalPage = Math.max(1, (total + PAGE_SIZE - 1) / PAGE_SIZE);
+                if (pPage[0] > totalPage) pPage[0] = totalPage;
+                if (pPage[0] < 1) pPage[0] = 1;
+                int from = (pPage[0] - 1) * PAGE_SIZE;
+                int to = Math.min(from + PAGE_SIZE, total);
+                pool.addAll(trs.subList(from, to));
+                pInfo.setText("共" + total + "条 · 第" + pPage[0] + "/" + totalPage + "页");
+                pPrev.setEnabled(pPage[0] > 1);
+                pNext.setEnabled(pPage[0] < totalPage);
+                pBar.setVisibility(View.VISIBLE);
+                if (pool.isEmpty()) emptyHint(holder, "他的回收站是空的");
+            } else {
+                pBar.setVisibility(View.GONE);
+                List<Record> recs = new ArrayList<>();
+                for (String who : people) {
+                    if (peerRecs.get(who) != null) recs.addAll(peerRecs.get(who));
+                }
+                if (people.isEmpty()) {
+                    emptyHint(holder, "还没勾同事\n点头像，在「全部」里给名字打√，他们才显示在这里");
+                    return;
+                }
+                pool.addAll(dedupe(recs));
+                if (pool.isEmpty()) {
+                    emptyHint(holder, "勾的这几位还没有记录");
+                    return;
+                }
+            }
+            more[0].run();
+        };
+
+        sv.setOnScrollChangeListener((v, x, y, ox, oy) -> {
+            if (!v.canScrollVertically(1) && shown[0] < pool.size()) more[0].run();
+        });
+
+        pPrev.setOnClickListener(v -> {
+            if (pPage[0] > 1) { pPage[0]--; load[0].run(); sv.scrollTo(0, 0); }
+        });
+        pNext.setOnClickListener(v -> {
+            if (pNext.isEnabled()) { pPage[0]++; load[0].run(); sv.scrollTo(0, 0); }
+        });
+
+        peerRefresh = () -> load[0].run();
+        load[0].run();
+
+        // 右下角回收站：和主页那个一样，切换只重铺列表，不重建整页
         Button fabTrash = floatBtn("🗑");
         if (peerViewTrash) fabTrash.setBackground(round(BLUE, 14));
         fabTrash.setOnClickListener(v -> {
             peerViewTrash = !peerViewTrash;
-            setContentView(peerListPage());
+            pPage[0] = 1;
+            t.setText(peerViewTrash ? "🗑 同事回收站" : "👥 同事");
+            fabTrash.setBackground(round(peerViewTrash ? BLUE : FLOAT_BG, 14));
+            load[0].run();
+            sv.scrollTo(0, 0);
         });
         FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(dp(50), dp(50));
         flp.gravity = Gravity.BOTTOM | Gravity.END;
@@ -4064,7 +4242,7 @@ public class MainActivity extends Activity {
             } else if (!peerAutoPulled) {
                 peerAutoPulled = true;
                 pullAllAsync(() -> {
-                    if (peerOpen) setContentView(peerListPage());
+                    if (peerOpen && load[0] != null) load[0].run();
                 });
             }
         }, 300);
@@ -4255,6 +4433,7 @@ public class MainActivity extends Activity {
     }
 
     private boolean peerOpen = false;
+    private Runnable peerRefresh;
 
     /** 关闭同事页，回到主界面（主界面重新按当前数据渲染一次） */
     private void closePeer() {
