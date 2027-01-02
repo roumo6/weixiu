@@ -1,6 +1,6 @@
 {
-  "versionCode": 45,
-  "versionName": "2.1.42",
+  "versionCode": 46,
+  "versionName": "2.1.43",
   "apkUrl": "https://github.com/roumo6/weixiu/releases/latest/download/app-debug.apk",
   "updateLog": "修好删除同步：一台手机删掉记录，另一台下拉后这条也跟着消失进回收站，不再被恢复回来；上传前先吸收另一台的删除，避免互相覆盖。"
 }
