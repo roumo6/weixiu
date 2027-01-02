@@ -67,6 +67,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -115,7 +116,7 @@ public class MainActivity extends Activity {
     private final Map<String, String[]> villageColorMap = new HashMap<>();
     private int villageColorIdx = 0;
 
-    private LinearLayout listBox, floatBar;
+    private LinearLayout listBox, floatBar, pullSlot;
     private TextView tvAvatar, tvMyName;
     private final java.util.Map<String, List<Record>> peerRecs = new java.util.LinkedHashMap<>();
     private final java.util.Map<String, List<Record>> peerTrashes = new java.util.LinkedHashMap<>();
@@ -142,6 +143,7 @@ public class MainActivity extends Activity {
     /** 主界面下拉时浮出来的小圆点 */
     private TextView tvPull;
     private boolean pulling = false;
+    private volatile boolean syncing = false;
     private ScrollView pullSv;
     private TextView pullDot;
     private long lastAutoCheck = 0;
@@ -192,7 +194,7 @@ public class MainActivity extends Activity {
         ScrollView sv = new ScrollView(this);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(10), dp(12), dp(10), dp(110));
+        content.setPadding(dp(10), dp(10), dp(10), dp(110));
 
         // ---- 顶部卡片 ----
         LinearLayout head = card();
@@ -254,7 +256,7 @@ public class MainActivity extends Activity {
         inputRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams irp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        irp.topMargin = dp(10);
+        irp.topMargin = dp(8);
 
         etAccount = addField(inputRow, "宽带账号", InputType.TYPE_CLASS_PHONE, 11);
         etPhone = addField(inputRow, "联系手机号", InputType.TYPE_CLASS_PHONE, 11);
@@ -266,8 +268,27 @@ public class MainActivity extends Activity {
 
         LinearLayout.LayoutParams headLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        headLp.bottomMargin = dp(10);
+        headLp.bottomMargin = dp(8);
         content.addView(head, headLp);
+
+        // ---- 下拉同步提示：位置在输入框下面，撑开多少，下面的列表就整体下移多少 ----
+        pullSlot = new LinearLayout(this);
+        pullSlot.setOrientation(LinearLayout.VERTICAL);
+        pullSlot.setGravity(Gravity.CENTER_HORIZONTAL);
+        content.addView(pullSlot, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0));
+
+        tvPull = new TextView(this);
+        tvPull.setTextSize(12);
+        tvPull.setTextColor(Color.parseColor("#475467"));
+        tvPull.setGravity(Gravity.CENTER);
+        tvPull.setBackground(round(Color.WHITE, 20));
+        tvPull.setPadding(dp(16), 0, dp(16), 0);
+        tvPull.setText("下拉同步");
+        tvPull.setAlpha(0f);
+        LinearLayout.LayoutParams pullLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(34));
+        pullSlot.addView(tvPull, pullLp);
 
         // ---- 列表 ----
         listBox = new LinearLayout(this);
@@ -278,22 +299,7 @@ public class MainActivity extends Activity {
         sv.addView(content);
         root.addView(sv, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        // ---- 下拉同步的小圆点（像 QQ：拖下来时浮出，松手变「接收中」）----
-        tvPull = new TextView(this);
-        tvPull.setTextSize(12);
-        tvPull.setTextColor(Color.parseColor("#475467"));
-        tvPull.setGravity(Gravity.CENTER);
-        tvPull.setBackground(round(Color.WHITE, 20));
-        tvPull.setPadding(dp(16), dp(9), dp(16), dp(9));
-        tvPull.setText("下拉同步");
-        tvPull.setAlpha(0f);
-        FrameLayout.LayoutParams pullLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        pullLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        pullLp.topMargin = dp(10);
-        root.addView(tvPull, pullLp);
-        attachPullToSync(sv, tvPull);
+        attachPullToSync(sv);
 
         // ---- 右下浮动按钮（📋 复制全部 / 🗑 回收站）----
         floatBar = new LinearLayout(this);
@@ -403,7 +409,7 @@ public class MainActivity extends Activity {
         e.setBackground(border(Color.WHITE, Color.parseColor("#d0d5dd"), 10));
         e.setPadding(dp(10), 0, dp(10), 0);
         e.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(46), 1);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1);
         if (parent.getChildCount() > 0) lp.leftMargin = dp(8);
         parent.addView(e, lp);
 
@@ -463,17 +469,18 @@ public class MainActivity extends Activity {
         row.setBackground(round(Color.WHITE, 12));
         LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rowLp.bottomMargin = dp(8);
+        rowLp.bottomMargin = dp(5);
         row.setLayoutParams(rowLp);
 
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.VERTICAL);
-        left.setPadding(dp(12), dp(10), dp(12), dp(10));
+        left.setPadding(dp(12), dp(7), dp(12), dp(7));
         row.addView(left, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         LinearLayout line1 = new LinearLayout(this);
         line1.setGravity(Gravity.CENTER_VERTICAL);
+        line1.setPadding(0, 0, dp(80), 0);
         for (final String p : r.allNumbers()) {
             TextView num = new TextView(this);
             num.setText(p);
@@ -491,12 +498,13 @@ public class MainActivity extends Activity {
         time.setSingleLine(true);                    // 关键：时间只占一行，绝不竖着折行
         time.setEllipsize(android.text.TextUtils.TruncateAt.END);
         time.setPadding(dp(6), 0, 0, 0);
-        line1.addView(time);
+        line1.addView(time, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         left.addView(line1);
 
         LinearLayout line2 = new LinearLayout(this);
         line2.setGravity(Gravity.CENTER_VERTICAL);
-        line2.setPadding(0, dp(4), dp(84), 0);
+        line2.setPadding(0, dp(2), dp(84), 0);
 
         String[] c = villageColor(r.village);
         TextView tag = new TextView(this);
@@ -543,7 +551,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         actsLp.gravity = Gravity.BOTTOM | Gravity.END;
         actsLp.rightMargin = dp(10);
-        actsLp.bottomMargin = dp(8);
+        actsLp.bottomMargin = dp(5);
         row.addView(acts, actsLp);
         return row;
     }
@@ -965,6 +973,7 @@ public class MainActivity extends Activity {
                     restore.setOnClickListener(v -> {
                         trash.remove(r);
                         r.delTime = 0;
+                        r.time = System.currentTimeMillis();   // 恢复算一次改动，盖过云端那条旧的删除记录
                         records.add(r);
                         Store.save(MainActivity.this, false, records);
                         Store.save(MainActivity.this, true, trash);
@@ -1503,6 +1512,7 @@ public class MainActivity extends Activity {
 
     /** 删除 Gitee 上的某个文件（改名时清理旧文件用） */
     private void giteeDel(String repo, String path, String token) throws Exception {
+        forgetMeta(repo + "/" + path);
         JSONObject meta = giteeMeta(repo, path, token);
         if (meta == null) return;
         String sha = meta.optString("sha", "");
@@ -1512,10 +1522,11 @@ public class MainActivity extends Activity {
                 + "&message=" + enc("改名清理旧文件 " + path);
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setRequestMethod("DELETE");
-        c.setConnectTimeout(10000);
-        c.setReadTimeout(15000);
+        c.setConnectTimeout(6000);
+        c.setReadTimeout(8000);
         int code = c.getResponseCode();
         if (code != 200 && code != 204) throw new Exception("HTTP " + code);
+        forgetMeta(repo + "/" + path);
     }
 
     private String cfg(String k) {
@@ -1583,27 +1594,56 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 刚拉过的文件短暂记住 8 秒，避免下拉时对同一个文件连发两次请求 */
+    private final Map<String, String> metaCache = new HashMap<>();
+    private final Map<String, Long> metaCacheAt = new HashMap<>();
+    /** 每个文件最近一次写入后的 sha，上传时直接带上，省掉一次「先查 sha」的请求 */
+    private final Map<String, String> shaCache = new HashMap<>();
+
+    private String shaOf(String key) {
+        synchronized (shaCache) {
+            String v = shaCache.get(key);
+            return v == null ? "" : v;
+        }
+    }
+
+    private void rememberMeta(String key, String body, String sha) {
+        synchronized (metaCache) {
+            metaCache.put(key, body);
+            metaCacheAt.put(key, System.currentTimeMillis());
+            if (sha.length() > 0) shaCache.put(key, sha);
+        }
+    }
+
+    private void forgetMeta(String key) {
+        synchronized (metaCache) {
+            metaCache.remove(key);
+            metaCacheAt.remove(key);
+        }
+    }
+
     /** 读取 Gitee 仓库里某个文件的元信息（含 sha 和 base64 内容），读不到返回 null */
     private JSONObject giteeMeta(String repo, String path, String token) throws Exception {
         if (path == null) path = "";
         path = path.trim();
         if (path.length() == 0) return null;      // 没有文件名就别去要元信息（会返回目录列表）
+        final String key = repo + "/" + path;
+        synchronized (metaCache) {
+            Long at = metaCacheAt.get(key);
+            if (at != null && System.currentTimeMillis() - at < 8000 && metaCache.containsKey(key)) {
+                return new JSONObject(metaCache.get(key));
+            }
+        }
         String url = "https://gitee.com/api/v5/repos/" + repo + "/contents/" + enc(path)
                 + "?access_token=" + enc(token) + "&ref=main";
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(10000);
-        c.setReadTimeout(12000);
+        c.setConnectTimeout(6000);
+        c.setReadTimeout(8000);
         c.setRequestProperty("Accept", "application/json");
         int code = c.getResponseCode();
         if (code == 404 || code == 400) return null;   // 文件还不存在，当成新建
         if (code != 200) {
-            StringBuilder err = new StringBuilder();
-            BufferedReader er = new BufferedReader(
-                    new InputStreamReader(c.getErrorStream(), "UTF-8"));
-            String el;
-            while ((el = er.readLine()) != null) err.append(el);
-            er.close();
-            throw new Exception("HTTP " + code + " " + err);
+            throw new Exception("HTTP " + code);
         }
         StringBuilder sb = new StringBuilder();
         BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
@@ -1612,7 +1652,9 @@ public class MainActivity extends Activity {
         br.close();
         String body = sb.toString().trim();
         if (body.length() == 0 || body.startsWith("[")) return null;   // 拿到的是目录列表，不是文件
-        return new JSONObject(body);
+        JSONObject o = new JSONObject(body);
+        rememberMeta(key, body, o.optString("sha", ""));
+        return o;
     }
 
     /** 列出仓库根目录下的文件（返回 JSONArray，失败抛异常） */
@@ -1620,8 +1662,8 @@ public class MainActivity extends Activity {
         String url = "https://gitee.com/api/v5/repos/" + repo + "/contents/"
                 + "?access_token=" + enc(token) + "&ref=main";
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(10000);
-        c.setReadTimeout(12000);
+        c.setConnectTimeout(6000);
+        c.setReadTimeout(8000);
         c.setRequestProperty("Accept", "application/json");
         int code = c.getResponseCode();
         if (code == 404) return new JSONArray();       // 空仓库
@@ -1645,32 +1687,70 @@ public class MainActivity extends Activity {
         return new String(Base64.decode(b64, Base64.DEFAULT), "UTF-8");
     }
 
-    /** 写入 Gitee（没有就新建，有就更新） */
+    /** 写入 Gitee（有 sha 就直接更新，sha 过期再查一次重试） */
     private void giteePut(String repo, String path, String token, String text) throws Exception {
-        JSONObject meta = giteeMeta(repo, path, token);
+        final String key = repo + "/" + path;
+        String sha = shaOf(key);
+        int code = putOnce(repo, path, token, text, sha);
+        if (code != 200 && code != 201 && (code == 400 || code == 409 || code == 422)) {
+            forgetMeta(key);                                  // sha 过期了，重新问一次真实 sha
+            JSONObject meta = giteeMeta(repo, path, token);
+            sha = meta != null ? meta.optString("sha", "") : "";
+            code = putOnce(repo, path, token, text, sha);
+        }
+        if (code != 200 && code != 201) throw new Exception("HTTP " + code);
+        forgetMeta(key);                                      // 内容变了，缓存的旧正文作废
+    }
+
+    private int putOnce(String repo, String path, String token, String text, String sha) throws Exception {
         StringBuilder body = new StringBuilder();
         body.append("access_token=").append(enc(token));
         body.append("&content=").append(enc(Base64.encodeToString(text.getBytes("UTF-8"), Base64.NO_WRAP)));
         body.append("&message=").append(enc("维护记录自动同步 " + fmt(System.currentTimeMillis())));
         body.append("&branch=").append(enc("main"));
         String method = "POST";
-        if (meta != null) {
-            body.append("&sha=").append(enc(meta.optString("sha", "")));
+        if (sha != null && sha.length() > 0) {
+            body.append("&sha=").append(enc(sha));
             method = "PUT";
         }
         String url = "https://gitee.com/api/v5/repos/" + repo + "/contents/" + enc(path);
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setRequestMethod(method);
         c.setDoOutput(true);
-        c.setConnectTimeout(10000);
-        c.setReadTimeout(20000);
+        c.setConnectTimeout(6000);
+        c.setReadTimeout(8000);
         c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
         OutputStream os = c.getOutputStream();
         os.write(body.toString().getBytes("UTF-8"));
         os.flush();
         os.close();
         int code = c.getResponseCode();
-        if (code != 200 && code != 201) throw new Exception("HTTP " + code);
+        if (code == 200 || code == 201) {
+            // 响应里带着新的 sha，记下来下次直接用
+            try {
+                StringBuilder sb = new StringBuilder();
+                BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
+                String l;
+                while ((l = br.readLine()) != null) sb.append(l);
+                br.close();
+                JSONObject o = new JSONObject(sb.toString());
+                String ns = o.optString("sha", "");
+                JSONObject content = o.optJSONObject("content");
+                if (content != null) ns = content.optString("sha", ns);
+                if (ns.length() > 0) {
+                    synchronized (metaCache) {
+                        shaCache.put(repo + "/" + path, ns);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        } else {
+            try {
+                c.getErrorStream().close();
+            } catch (Exception ignored) {
+            }
+        }
+        return code;
     }
 
     /** 第一次打开时，先给自己起个拼音名字，起完才会同步 */
@@ -1805,12 +1885,37 @@ public class MainActivity extends Activity {
         if (!isFinishing()) d.show();
     }
 
-    /** 列表已经在最顶上时，往下拖一把就同步一次：先传自己的，再把云端最新的拉回来 */
-    private void attachPullToSync(final ScrollView sv, final TextView dot) {
+    /** 提示占位区的高度：撑开多少，下面的列表整体就往下走多少 */
+    private void setSlotHeight(int h) {
+        if (pullSlot == null) return;
+        ViewGroup.LayoutParams lp = pullSlot.getLayoutParams();
+        if (lp != null && lp.height != h) {
+            lp.height = h;
+            pullSlot.setLayoutParams(lp);
+        }
+    }
+
+    private int slotHeight() {
+        if (pullSlot == null) return 0;
+        ViewGroup.LayoutParams lp = pullSlot.getLayoutParams();
+        return lp == null ? 0 : lp.height;
+    }
+
+    private void animateSlotTo(int target) {
+        if (pullSlot == null) return;
+        android.animation.ValueAnimator va = android.animation.ValueAnimator.ofInt(slotHeight(), target);
+        va.setDuration(150);
+        va.addUpdateListener(a -> setSlotHeight((int) a.getAnimatedValue()));
+        va.start();
+    }
+
+    /** 列表已经在最顶上时，往下拖一把就同步一次：先把云端自己那份拉回来对齐 */
+    private void attachPullToSync(final ScrollView sv) {
         pullSv = sv;
-        pullDot = dot;
-        final int maxPull = dp(88);      // 最多拉这么高
-        final int armedAt = dp(70);      // 超过就松手同步
+        pullDot = tvPull;
+        final int maxPull = dp(76);      // 最多拉这么高
+        final int armedAt = dp(58);      // 超过就松手同步
+        final int holdAt = dp(50);       // 松手后停留的高度
         sv.setOnTouchListener(new View.OnTouchListener() {
             float startY = -1;
             boolean armed = false;
@@ -1830,14 +1935,14 @@ public class MainActivity extends Activity {
                         float dy = e.getY() - startY;
                         if (sv.getScrollY() <= 0 && dy > 0) {
                             lastPull = Math.min(dy * 0.55f, maxPull);
-                            sv.setTranslationY(lastPull);
-                            dot.setAlpha(Math.min(1f, lastPull / armedAt));
+                            setSlotHeight((int) lastPull);
+                            tvPull.setAlpha(Math.min(1f, lastPull / (armedAt * 0.8f)));
                             armed = lastPull >= armedAt;
-                            dot.setText(armed ? "松手同步" : "下拉同步");
+                            tvPull.setText(armed ? "松手同步" : "下拉同步");
                         } else if (lastPull > 0) {
                             lastPull = 0;
-                            sv.setTranslationY(0);
-                            dot.setAlpha(0f);
+                            animateSlotTo(0);
+                            tvPull.setAlpha(0f);
                             armed = false;
                         }
                         break;
@@ -1847,13 +1952,13 @@ public class MainActivity extends Activity {
                         if (armed) {
                             armed = false;
                             pulling = true;
-                            sv.animate().translationY(dp(64)).setDuration(160).start();
-                            dot.setAlpha(1f);
+                            setSlotHeight(holdAt);
+                            tvPull.setAlpha(1f);
                             startPullTicker();
                             syncNow();
                         } else {
-                            sv.animate().translationY(0).setDuration(160).start();
-                            dot.animate().alpha(0f).setDuration(160).start();
+                            animateSlotTo(0);
+                            tvPull.animate().alpha(0f).setDuration(150).start();
                         }
                         startY = -1;
                         lastPull = 0;
@@ -1888,39 +1993,94 @@ public class MainActivity extends Activity {
     private void finishPull() {
         pulling = false;
         pullTicker.removeCallbacks(pullTick);
-        if (pullSv != null) pullSv.animate().translationY(0).setDuration(180).start();
+        animateSlotTo(0);
         if (pullDot != null) {
-            pullDot.animate().rotation(0f).alpha(0f).setDuration(180).start();
+            pullDot.animate().alpha(0f).setDuration(150).start();
             pullDot.setText("下拉同步");
         }
     }
 
-    /** 下拉同步：上传 + 拉回（两台手机同一个账号靠这个对上） */
+    /** 下拉同步：先把云端自己那份拉回来对齐（一次请求就收工），上传和同事名单放后面慢慢做 */
     private void syncNow() {
         if (!hasSyncCfg() || myFile().length() == 0) {
             finishPull();
             if (myName().length() == 0) showNameDialog();
             return;
         }
+        if (syncing) {
+            finishPull();
+            return;
+        }
+        syncing = true;
         final String repo = syncRepo(), token = syncToken(), file = myFile();
         new Thread(() -> {
-            boolean ok = true;
+            boolean ok;
             try {
-                mergeSelf(repo, token, file);          // 先把云端自己那份合并回来，防空记录清空
-                giteePut(repo, file, token, myBackup());   // 传上去
-                mergeSelf(repo, token, file);          // 再拉回来（另一台手机传的也能合并）
-                pullEveryone(repo, token, file);       // 顺带刷新同事名单
+                mergeSelf(repo, token, file);          // 一次 GET：另一台的新增/删除都在这里对齐
+                ok = lastMergeOk;
             } catch (Exception e) {
                 ok = false;
             }
             final boolean good = ok;
+            // 关键路径到此结束，下拉马上收回去，手感就是「一松手就完」
             runOnUiThread(() -> {
                 render();
                 if (peerOpen) setContentView(peerListPage());
                 finishPull();
                 toast(good ? "已同步" : "同步没成功，检查下网络再拉一次");
             });
+            // 上传自己的改动 + 刷同事名单，都不占着下拉
+            new Thread(() -> {
+                try {
+                    if (good) {
+                        boolean empty;
+                        synchronized (MainActivity.this) {
+                            empty = records.isEmpty() && trash.isEmpty();
+                        }
+                        if (!empty) {
+                            final String text = myBackup();
+                            String remote = null;
+                            try {
+                                remote = giteeGet(repo, file, token);
+                            } catch (Exception ignored) {
+                            }
+                            if (!remoteSameRecords(remote, text)) giteePut(repo, file, token, text);
+                            synchronized (MainActivity.this) {
+                                saveSnap(file, false, records);
+                                saveSnap(file, true, trash);
+                            }
+                        }
+                    }
+                    pullEveryone(repo, token, file);
+                    runOnUiThread(() -> {
+                        if (peerOpen) setContentView(peerListPage());
+                    });
+                } catch (Exception ignored) {
+                } finally {
+                    syncing = false;
+                }
+            }).start();
         }).start();
+    }
+
+    /** 云端那份的 records 和本地一模一样就不用再写一次 */
+    private boolean remoteSameRecords(String remote, String text) {
+        if (remote == null || remote.trim().length() == 0) return false;
+        try {
+            Object rj = new JSONTokener(remote).nextValue();
+            JSONObject b = new JSONObject(text);
+            String rr;
+            if (rj instanceof JSONObject) {
+                rr = String.valueOf(((JSONObject) rj).opt("records"));
+            } else if (rj instanceof JSONArray) {
+                rr = rj.toString();
+            } else {
+                rr = "";
+            }
+            return rr.equals(String.valueOf(b.opt("records")));
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /** 存完记录后延迟 1.5 秒推一次，避免连续操作时推好几遍 */
@@ -1933,16 +2093,27 @@ public class MainActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable pushTask = new Runnable() {
         public void run() {
+            // 下拉同步正在跑时先让一让，免得同一个文件两次写入打架
+            if (syncing) {
+                handler.postDelayed(this, 1200);
+                return;
+            }
             new Thread(() -> {
                 try {
                     final String repo = syncRepo(), file = myFile(), token = syncToken();
                     // 没起名字 / 没配仓库时直接不推，免得拿空路径去请求变成奇怪报错
                     if (file.length() == 0 || repo.length() == 0 || token.length() == 0) return;
-                    // 第一次上传前先拉自己那份合并，免得空记录把云端清掉
-                    if (!selfLoaded) {
-                        selfLoaded = true;
-                        if (mergeSelf(repo, token, file)) runOnUiThread(MainActivity.this::render);
+                    // 每次上传前都先拉一次：把另一台的删除（回收站墓碑）先吸收进来，别把删掉的又写回去
+                    boolean merged;
+                    try {
+                        merged = mergeSelf(repo, token, file);
+                        if (merged) runOnUiThread(MainActivity.this::render);
+                    } catch (Exception ignored) {
+                        merged = false;
                     }
+                    selfLoaded = true;
+                    // 拉不到云端就别覆盖它：多半是网络问题，写上去可能把别人的数据盖掉
+                    if (!lastMergeOk) return;
                     final String text = myBackup();
                     String remote = null;
                     try {
@@ -1978,6 +2149,10 @@ public class MainActivity extends Activity {
                         }
                     }
                     giteePut(repo, file, token, text);
+                    synchronized (MainActivity.this) {
+                        saveSnap(file, false, records);
+                        saveSnap(file, true, trash);
+                    }
                 } catch (Exception e) {
                     runOnUiThread(() -> toast("☁ 同步没成功，检查下网络；改一次记录会再自动上传"));
                 }
@@ -2001,42 +2176,183 @@ public class MainActivity extends Activity {
     /** 上传/首次登录前，先把自己云端那份拉回来并进本地，防止空记录覆盖云端 */
     private volatile boolean selfLoaded = false;
 
+    /** 上次成功拉到的云端记录 ID，用来判断“这条是被另一台删掉的” */
+    private boolean hasCfg(String k) {
+        return getSharedPreferences("weixiu_store", MODE_PRIVATE).contains(k);
+    }
+
+    private java.util.Set<Long> loadSnap(String file, boolean inTrash) {
+        String k = "snap_" + (inTrash ? "t_" : "r_") + file;
+        if (!hasCfg(k)) return null;
+        java.util.HashSet<Long> out = new java.util.HashSet<>();
+        String v = cfg(k);
+        if (v.length() > 0) {
+            for (String s : v.split(",")) {
+                try {
+                    out.add(Long.parseLong(s.trim()));
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return out;
+    }
+
+    private void saveSnap(String file, boolean inTrash, List<Record> list) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append(",");
+            sb.append(list.get(i).id);
+        }
+        setCfg("snap_" + (inTrash ? "t_" : "r_") + file, sb.toString());
+    }
+
+    private int indexById(List<Record> list, long id) {
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).id == id) return i;
+        }
+        return -1;
+    }
+
+    private String numKey(Record r) {
+        List<String> nums = new ArrayList<>(r.allNumbers());
+        Collections.sort(nums);
+        return join(nums);
+    }
+
+    private volatile boolean lastMergeOk = false;
+
     private boolean mergeSelf(String repo, String token, String file) {
         try {
             String remote = giteeGet(repo, file, token);
-            if (remote == null || remote.trim().length() == 0) return false;
-            List<Record> rc = parsePeer(remote);
-            List<Record> rt = parsePeerTrash(remote);
-            boolean changed = false;
-            synchronized (this) {
-                Map<String, Boolean> have = new HashMap<>();
-                for (Record r : records) have.put(join(r.allNumbers()) + "|" + r.time, true);
+            if (remote == null || remote.trim().length() == 0) {
+                lastMergeOk = true;      // 云端还没有这个文件，不算失败
+                return false;
+            }
+            boolean changed = applyRemote(file, remote);
+            // 本次看到的云端状态作为下一次判断的基准
+            saveSnap(file, false, parsePeer(remote));
+            saveSnap(file, true, parsePeerTrash(remote));
+            lastMergeOk = true;
+            return changed;
+        } catch (Exception e) {
+            lastMergeOk = false;
+            return false;
+        }
+    }
+
+    /** 把云端那份（records + trash）对账进本地：同一账号两台手机靠这个对齐增删 */
+    private boolean applyRemote(String file, String remote) {
+        List<Record> rc;
+        List<Record> rt;
+        try {
+            rc = parsePeer(remote);
+            rt = parsePeerTrash(remote);
+        } catch (Exception e) {
+            return false;
+        }
+        boolean changed = false;
+        synchronized (this) {
+                Map<Long, Record> remoteRec = new HashMap<>();
+                for (Record r : rc) remoteRec.put(r.id, r);
+                Map<Long, Record> remoteTrash = new HashMap<>();
+                for (Record r : rt) remoteTrash.put(r.id, r);
+                Map<String, Record> trashByNum = new HashMap<>();
+                for (Record r : rt) trashByNum.put(numKey(r), r);
+                // 本机自己删掉的（还在本机回收站里），不能又被云端那份加回来
+                Map<Long, Record> localTrash = new HashMap<>();
+                for (Record r : trash) localTrash.put(r.id, r);
+                Map<String, Record> localTrashByNum = new HashMap<>();
+                for (Record r : trash) localTrashByNum.put(numKey(r), r);
+
+                // 1) 云端回收站里有这条：另一台手机删了，本机列表里跟着去掉
+                for (int i = records.size() - 1; i >= 0; i--) {
+                    Record r = records.get(i);
+                    Record gone = remoteTrash.get(r.id);
+                    if (gone == null) gone = trashByNum.get(numKey(r));          // id 对不上时按号码认人
+                    if (gone == null) continue;
+                    if (gone.delTime <= 0 || gone.delTime < r.time) continue;    // 删除比这条还旧，说明后来又编辑过
+                    records.remove(i);
+                    if (indexById(trash, gone.id) < 0 && indexById(trash, r.id) < 0) {
+                        r.delTime = gone.delTime;
+                        trash.add(0, r);
+                    }
+                    changed = true;
+                }
+
+                // 2) 云端正常列表里有、本机还在回收站：另一台恢复过，本机也放回去
+                for (int i = trash.size() - 1; i >= 0; i--) {
+                    Record r = trash.get(i);
+                    Record back = remoteRec.get(r.id);
+                    if (back == null || remoteTrash.containsKey(r.id)) continue;
+                    if (back.time <= r.delTime) continue;                        // 云端那份比删除还旧，保持删除
+                    trash.remove(i);
+                    r.delTime = 0;
+                    if (indexById(records, r.id) < 0) records.add(r);
+                    changed = true;
+                }
+
+                // 3) 云端新增 / 另一台改过的记录（本机删掉的不要）
+                Map<String, Boolean> haveNum = new HashMap<>();
+                for (Record r : records) haveNum.put(numKey(r), true);
                 for (Record r : rc) {
-                    String k = join(r.allNumbers()) + "|" + r.time;
-                    if (have.containsKey(k)) continue;
-                    r.owner = "";
-                    records.add(r);
-                    have.put(k, true);
-                    changed = true;
+                    Record mine = localTrash.get(r.id);
+                    if (mine == null) mine = localTrashByNum.get(numKey(r));
+                    if (mine != null && mine.delTime >= r.time) continue;
+                    int idx = indexById(records, r.id);
+                    if (idx >= 0) {
+                        if (r.time > records.get(idx).time) {
+                            records.set(idx, r);
+                            changed = true;
+                        }
+                    } else if (!haveNum.containsKey(numKey(r))) {
+                        r.owner = "";
+                        records.add(r);
+                        haveNum.put(numKey(r), true);
+                        changed = true;
+                    }
                 }
-                Map<String, Boolean> haveT = new HashMap<>();
-                for (Record r : trash) haveT.put(join(r.allNumbers()) + "|" + r.time, true);
+
+                // 4) 云端回收站新增 / 更新（同一个客户只留一条）
                 for (Record r : rt) {
-                    String k = join(r.allNumbers()) + "|" + r.time;
-                    if (haveT.containsKey(k)) continue;
-                    trash.add(r);
-                    haveT.put(k, true);
-                    changed = true;
+                    int idx = indexById(trash, r.id);
+                    if (idx >= 0) {
+                        if (r.delTime > trash.get(idx).delTime) {
+                            trash.set(idx, r);
+                            changed = true;
+                        }
+                    } else if (!localTrashByNum.containsKey(numKey(r))) {
+                        boolean revived = false;      // 本机已经把它恢复回来了，就别又塞进回收站
+                        for (Record x : records) {
+                            if (numKey(x).equals(numKey(r)) && x.time >= r.delTime) {
+                                revived = true;
+                                break;
+                            }
+                        }
+                        if (revived) continue;
+                        trash.add(0, r);
+                        localTrashByNum.put(numKey(r), r);
+                        changed = true;
+                    }
                 }
+
+                // 5) 回收站里的记录：云端彻底删掉了，本机也清掉
+                java.util.Set<Long> snapT = loadSnap(file, true);
+                if (snapT != null) {
+                    Iterator<Record> it = trash.iterator();
+                    while (it.hasNext()) {
+                        Record r = it.next();
+                        if (!snapT.contains(r.id) || remoteTrash.containsKey(r.id)) continue;
+                        it.remove();
+                        changed = true;
+                    }
+                }
+
                 if (changed) {
                     Store.save(MainActivity.this, false, records);
                     Store.save(MainActivity.this, true, trash);
                 }
             }
-            return changed;
-        } catch (Exception e) {
-            return false;
-        }
+        return changed;
     }
 
     /** 启动时先拉一次：自己的记录补回本地 + 同事名单出来 */
